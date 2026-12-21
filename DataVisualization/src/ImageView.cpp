@@ -5,25 +5,28 @@
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+
 #include "helpers.h"
 
 namespace {
-    void clear(std::stack<cv::Rect>& values) { 
-        while (!values.empty()) 
+    void clear(std::stack<cv::Rect>& values) {
+        while (!values.empty())
             values.pop();
     }
 
     template <typename T> std::string formatComponents(const cv::Mat& image, const cv::Point& point) {
         std::ostringstream output;
         output << std::setprecision(10);
-
         const T* const pixel = image.ptr<T>(point.y) + point.x * image.channels();
         if (image.channels() > 1)
             output << '[';
         for (int channel = 0; channel < image.channels(); ++channel) {
             if (channel != 0)
                 output << ", ";
-            output << pixel[channel];
+            if constexpr (sizeof(T) == 1)
+                output << static_cast<int>(pixel[channel]); // print 8-bit values as numbers, not characters
+            else
+                output << static_cast<double>(pixel[channel]);
         }
         if (image.channels() > 1)
             output << ']';
@@ -33,8 +36,7 @@ namespace {
     std::string formatRawValue(const cv::Mat& image, const cv::Point& point) {
         if (point.x < 0 || point.y < 0 || point.x >= image.cols || point.y >= image.rows)
             return "<outside raw-data bounds>";
-
-        switch (image.depth()) { 
+        switch (image.depth()) {
         case CV_8U:
             return formatComponents<uchar>(image, point);
         case CV_8S:
@@ -49,21 +51,8 @@ namespace {
             return formatComponents<float>(image, point);
         case CV_64F:
             return formatComponents<double>(image, point);
-        case CV_16F: {
-            std::ostringstream output;
-            output << std::setprecision(10);
-            const cv::float16_t* const pixel = image.ptr<cv::float16_t>(point.y) + point.x * image.channels();
-            if (image.channels() > 1)
-                output << '[';
-            for (int channel = 0; channel < image.channels(); ++channel) {
-                if (channel != 0)
-                    output << ", ";
-                output << static_cast<float>(pixel[channel]);
-            }
-            if (image.channels() > 1)
-                output << ']';
-            return output.str();
-        }
+        case CV_16F:
+            return formatComponents<cv::float16_t>(image, point);
         default:
             return "<unsupported depth>";
         }
@@ -71,43 +60,91 @@ namespace {
 } // namespace
 
 ImageView::ImageView(const std::string& windowHandle) : ViewBase(windowHandle) {
-    if (cv::getVersionMajor() >= 4 && cv::getVersionMinor() >= 5)
-        builtinColormapCount = 22;
-    setSpectrumColorMap(cv::COLORMAP_JET);
-    _viewOptionChange = false;
+    setMouseInputProcessing(true);
+    setSpectrumColorMap(colormapIndex);
+    classLegend = addFloatingWindow(std::make_shared<Legend>(FloatingWindow::Dock::TopLeft));
+    classLegend->setToggleHandler([this](std::size_t index, bool enabled) { setClassVisible(index, enabled); });
+}
+
+// =====================================================================================================================
+// Image
+// =====================================================================================================================
+
+void ImageView::setImage(const cv::Mat& image) {
+    if (image.size() != orig.size())
+        clearClassMap(); // a map for another size of image cannot be drawn over this one
+    orig = image.clone();
+    setViewInColorAsOriginal();
+    resetBuffers();
+    viewportChanged();
+}
+
+bool ImageView::canOpen() const {
+    return !orig.empty();
+}
+void ImageView::onOpened() {
+    fitPlotToViewport();
+}
+
+void ImageView::associateRawData(const cv::Mat* rawData) {
+    pdata = rawData != nullptr && !rawData->empty() ? rawData : nullptr;
+}
+void ImageView::clearRawDataAssociation() noexcept {
+    pdata = nullptr;
+}
+bool ImageView::hasAssociatedRawData() const noexcept {
+    return pdata != nullptr && !pdata->empty();
+}
+const cv::Mat* ImageView::getAssociatedRawData() const noexcept {
+    return hasAssociatedRawData() ? pdata : nullptr;
+}
+
+// =====================================================================================================================
+// View options
+// =====================================================================================================================
+
+void ImageView::viewportChanged() {
+    ++viewportVersion;
+    invalidateView();
+}
+void ImageView::viewOptionsChanged() {
+    ++viewOptionVersion;
+    invalidateView();
 }
 
 void ImageView::setShowValueSpectrum(bool show) {
-    if (_showSpectrum == show) return;
+    if (_showSpectrum == show)
+        return;
     _showSpectrum = show;
-    _viewOptionChange = true;
-    invalidateView();
+    viewOptionsChanged();
 }
 
 void ImageView::setSpectrumColorMap(int colormap, bool reverse) {
-    colormap = std::clamp(colormap, 0, builtinColormapCount);
-    cv::Mat ramp(256, 1, CV_8UC1);
-    for (int i = 0; i < 256; ++i)
-        ramp.at<uchar>(i, 0) = static_cast<uchar>(reverse ? 255 - i : i);
-    cv::Mat map;
-    cv::applyColorMap(ramp, map, colormap);
-    setSpectrumColorMap(map);
+    colormapIndex = std::clamp(colormap, 0, builtinColormapCount() - 1);
+    colormapReversed = reverse;
+    setSpectrumColorMap(colormapTable(colormapIndex, reverse));
 }
 
 void ImageView::setSpectrumColorMap(const cv::Mat& colormap) {
-    if (colormap.type() != CV_8UC3 || colormap.total() != 256) return;
-    cv::Mat normalized = colormap.reshape(3, 256).clone();           ////Why??
-    if (!customColormap.empty() && cv::norm(normalized, customColormap, cv::NORM_INF) == 0.0) return;
+    if (colormap.type() != CV_8UC3 || colormap.total() != 256)
+        return;
+    // Stored as one column of 256 entries (cv::applyColorMap's user-table form), whatever shape it came in.
+    cv::Mat normalized = colormap.reshape(3, 256).clone();
+    if (!customColormap.empty() && cv::norm(normalized, customColormap, cv::NORM_INF) == 0.0)
+        return;
     customColormap = normalized;
-    _viewOptionChange = true;
-    invalidateView();
+    viewOptionsChanged();
+}
+
+cv::Mat ImageView::getSpectrumColorMap() const {
+    return customColormap.clone();
 }
 
 void ImageView::setViewInColor(bool viewAsColor) {
-    if (_viewAsColor == viewAsColor) return;
+    if (_viewAsColor == viewAsColor)
+        return;
     _viewAsColor = viewAsColor;
-    _viewOptionChange = true;
-    invalidateView();
+    viewOptionsChanged();
 }
 
 void ImageView::setViewInColorAsOriginal() {
@@ -115,74 +152,34 @@ void ImageView::setViewInColorAsOriginal() {
 }
 
 void ImageView::setKeepAspect(bool keep) {
-    if (_aspectLocked == keep) return;
+    if (_aspectLocked == keep)
+        return;
     _aspectLocked = keep;
-    if (!orig.empty()) {
+    if (!orig.empty())
         fitPlotToViewport();
-        invalidateView();
-    }
 }
 
 void ImageView::setMaximumWindowSize(cv::Size size) {
-    if (size.width <= 0 || size.height <= 0) return;
+    if (size.width <= 0 || size.height <= 0)
+        return;
     maxplotsize = size;
-    if (!orig.empty()) fitPlotToViewport();
-    invalidateView();
+    fitPlotToViewport();
 }
 
-bool ImageView::hasAssociatedRawData() const noexcept {
-    return pdata != nullptr && !pdata->empty();
-}
-
-const cv::Mat* ImageView::getAssociatedRawData() const noexcept {
-    return hasAssociatedRawData() ? pdata : nullptr;
-}
-
-void ImageView::clearRightSelection() {
-    clear(rightSelectionHistory);
-    clear(rightSelectionRedo);
-    invalidateView();
-}
-
-bool ImageView::printRawSelectionStatistics(std::ostream& output) const {
-    if (pdata == nullptr || pdata->empty() || pdata->dims != 2 || viewport.empty()) {
-        output << "Raw selection statistics unavailable: no compatible raw matrix is associated.\n";
-        return false;
+void ImageView::fitPlotToViewport() {
+    cv::Size size = maxplotsize;
+    if (_aspectLocked && !viewport.empty()) {
+        const double scale = std::min(static_cast<double>(maxplotsize.width) / viewport.width,
+            static_cast<double>(maxplotsize.height) / viewport.height);
+        size = { std::max(1, cvRound(viewport.width * scale)), std::max(1, cvRound(viewport.height * scale)) };
     }
-
-    const cv::Rect requested = rightSelectionHistory.empty() ? viewport : rightSelectionHistory.top();
-    const cv::Rect rawBounds(0, 0, pdata->cols, pdata->rows);
-    const cv::Rect selection = requested & rawBounds;
-    if (selection.empty()) {
-        output << "Raw selection statistics unavailable: selected rectangle is outside raw-data bounds.\n";
-        return false;
-    }
-
-    const cv::Mat rawSelection = (*pdata)(selection);
-    output << "Raw statistics for " << (rightSelectionHistory.empty() ? "viewport " : "right selection ") << selection
-           << " (" << rawSelection.total() << " pixels, " << rawSelection.channels() << " channel"
-           << (rawSelection.channels() == 1 ? "" : "s") << ")\n";
-    if (selection != requested)
-        output << "  Note: clipped from " << requested << " to raw-data bounds.\n";
-
-    for (int channelIndex = 0; channelIndex < rawSelection.channels(); ++channelIndex) {
-        cv::Mat channel;
-        cv::extractChannel(rawSelection, channel, channelIndex);
-        cv::Scalar mean;
-        cv::Scalar standardDeviation;
-        double minimum{};
-        double maximum{};
-        cv::minMaxLoc(channel, &minimum, &maximum);
-        cv::meanStdDev(channel, mean, standardDeviation);
-        output << "  channel " << channelIndex << ": mean=" << std::setprecision(10) << mean[0]
-               << " stddev=" << standardDeviation[0] << " min=" << minimum << " max=" << maximum << '\n';
-    }
-    return true;
+    resizeWindow(size);
 }
 
-cv::Mat ImageView::getSpectrumColorMap() const {
-    return customColormap.clone();
-}
+// =====================================================================================================================
+// Zoom and selections
+// =====================================================================================================================
+
 cv::Rect ImageView::getCurrentRightSelectRect() const {
     return rightSelectionHistory.empty() ? cv::Rect{} : rightSelectionHistory.top();
 }
@@ -193,27 +190,298 @@ cv::Mat ImageView::getViewportImage() const {
     return orig.empty() || viewport.empty() ? cv::Mat{} : orig(viewport).clone();
 }
 
-bool ImageView::hasViewportChanged() {
-    const bool changed = _viewportChange;
-    _viewportChange = false;
-    return changed;
-}
-bool ImageView::hasViewOptionChanged() {
-    const bool changed = _viewOptionChange;
-    _viewOptionChange = false;
-    return changed;
+void ImageView::resetBuffers() {
+    viewport = { 0, 0, orig.cols, orig.rows };
+    clear(leftSelectionHistory);
+    clear(leftSelectionRedo);
+    clear(rightSelectionHistory);
+    clear(rightSelectionRedo);
+    leftClicks.clear();
+    rightClicks.clear();
+    fitPlotToViewport();
 }
 
+bool ImageView::undoLeft() {
+    if (leftSelectionHistory.empty())
+        return false;
+    leftSelectionRedo.push(viewport);
+    viewport = leftSelectionHistory.top();
+    leftSelectionHistory.pop();
+    fitPlotToViewport();
+    viewportChanged();
+    return true;
+}
+bool ImageView::redoLeft() {
+    if (leftSelectionRedo.empty())
+        return false;
+    leftSelectionHistory.push(viewport);
+    viewport = leftSelectionRedo.top();
+    leftSelectionRedo.pop();
+    fitPlotToViewport();
+    viewportChanged();
+    return true;
+}
+bool ImageView::undoRight() {
+    if (rightSelectionHistory.empty())
+        return false;
+    rightSelectionRedo.push(rightSelectionHistory.top());
+    rightSelectionHistory.pop();
+    invalidateView();
+    return true;
+}
+bool ImageView::redoRight() {
+    if (rightSelectionRedo.empty())
+        return false;
+    rightSelectionHistory.push(rightSelectionRedo.top());
+    rightSelectionRedo.pop();
+    invalidateView();
+    return true;
+}
+void ImageView::clearRightSelection() {
+    clear(rightSelectionHistory);
+    clear(rightSelectionRedo);
+    invalidateView();
+}
+
+// =====================================================================================================================
+// Class map
+// =====================================================================================================================
+
+void ImageView::setClassMap(const cv::Mat& labels, const std::vector<std::string>& names,
+    std::vector<cv::Scalar> colors) {
+    if (labels.empty() || labels.type() != CV_32SC1 || labels.size() != orig.size() || names.empty()) {
+        clearClassMap();
+        return;
+    }
+    classLabels = labels.clone();
+    for (std::size_t i = colors.size(); i < names.size(); ++i)
+        colors.push_back(categoricalColor(i));
+    colors.resize(names.size());
+    // Keep a class switched off when the new map has a class of the same name at the same position (re-running a
+    // method with the same class count, say); everything else starts visible.
+    std::vector<bool> hidden(names.size(), false);
+    for (std::size_t i = 0; i < names.size() && i < classNames.size(); ++i)
+        if (names[i] == classNames[i])
+            hidden[i] = classHidden[i];
+    classNames = names;
+    classColors = std::move(colors);
+    classHidden = std::move(hidden);
+    std::vector<Legend::Entry> entries;
+    for (std::size_t i = 0; i < classNames.size(); ++i)
+        entries.push_back({ classNames[i], classColors[i], !classHidden[i], 6 });
+    classLegend->setEntries(std::move(entries));
+    classLegend->setVisible(classMapVisible);
+    invalidateView();
+}
+
+void ImageView::clearClassMap() {
+    if (classLabels.empty() && classNames.empty())
+        return;
+    classLabels.release();
+    classNames.clear();
+    classColors.clear();
+    classHidden.clear();
+    classLegend->setEntries({});
+    invalidateView();
+}
+
+void ImageView::setClassMapVisible(bool visible) {
+    if (visible == classMapVisible)
+        return;
+    classMapVisible = visible;
+    classLegend->setVisible(visible);
+    invalidateView();
+}
+
+void ImageView::setClassOpacity(double opacity) {
+    opacity = std::clamp(opacity, 0.0, 1.0);
+    if (opacity == classOpacity)
+        return;
+    classOpacity = opacity;
+    if (hasClassMap())
+        invalidateView();
+}
+
+void ImageView::setClassVisible(std::size_t index, bool visible) {
+    if (index >= classHidden.size() || classHidden[index] == !visible)
+        return;
+    classHidden[index] = !visible;
+    classLegend->setEntryEnabled(index, visible);
+    invalidateView();
+}
+
+// Blends the class colours over the content part of 'view' (not the spectrum strip). The view becomes 8-bit BGR,
+// converted the way cv::imshow() would show it, so colours look the same over any kind of image.
+void ImageView::drawClassMap(cv::Mat& view) const {
+    if (!hasClassMap() || !classMapVisible || view.empty() || viewport.empty() || classOpacity <= 0.0)
+        return;
+    if (view.depth() != CV_8U) {
+        const double scale = view.depth() == CV_16U ? 1.0 / 257.0
+            : view.depth() == CV_32F || view.depth() == CV_64F ? 255.0
+            : 1.0;
+        view.convertTo(view, CV_8U, scale);
+    }
+    if (view.channels() == 1)
+        cv::cvtColor(view, view, cv::COLOR_GRAY2BGR);
+    else if (view.channels() == 4)
+        cv::cvtColor(view, view, cv::COLOR_BGRA2BGR);
+    cv::Mat labels;
+    cv::resize(classLabels(viewport), labels, plotsize, 0.0, 0.0, cv::INTER_NEAREST);
+    const int classCount = getClassCount();
+    std::vector<cv::Vec3b> colors(classCount);
+    for (int c = 0; c < classCount; ++c)
+        colors[c] = cv::Vec3b(cv::saturate_cast<uchar>(classColors[c][0]), cv::saturate_cast<uchar>(classColors[c][1]),
+            cv::saturate_cast<uchar>(classColors[c][2]));
+    const float alpha = static_cast<float>(classOpacity);
+    for (int y = 0; y < labels.rows && y < view.rows; ++y) {
+        const int* label = labels.ptr<int>(y);
+        cv::Vec3b* pixel = view.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < labels.cols && x < view.cols; ++x) {
+            const int c = label[x];
+            if (c < 0 || c >= classCount || classHidden[c])
+                continue;
+            for (int ch = 0; ch < 3; ++ch)
+                pixel[x][ch] = cv::saturate_cast<uchar>(pixel[x][ch] * (1.0f - alpha) + colors[c][ch] * alpha);
+        }
+    }
+}
+
+// =====================================================================================================================
+// Reports
+// =====================================================================================================================
+
+bool ImageView::printRawSelectionStatistics(std::ostream& output) const {
+    if (pdata == nullptr || pdata->empty() || pdata->dims != 2 || viewport.empty()) {
+        output << "Raw selection statistics unavailable: no compatible raw matrix is associated.\n";
+        return false;
+    }
+    const cv::Rect requested = rightSelectionHistory.empty() ? viewport : rightSelectionHistory.top();
+    const cv::Rect selection = requested & cv::Rect(0, 0, pdata->cols, pdata->rows);
+    if (selection.empty()) {
+        output << "Raw selection statistics unavailable: selected rectangle is outside raw-data bounds.\n";
+        return false;
+    }
+    const cv::Mat rawSelection = (*pdata)(selection);
+    output << "Raw statistics for " << (rightSelectionHistory.empty() ? "viewport " : "right selection ") << selection
+        << " (" << rawSelection.total() << " pixels, " << rawSelection.channels() << " channel"
+        << (rawSelection.channels() == 1 ? "" : "s") << ")\n";
+    if (selection != requested)
+        output << "  Note: clipped from " << requested << " to raw-data bounds.\n";
+    for (int channelIndex = 0; channelIndex < rawSelection.channels(); ++channelIndex) {
+        cv::Mat channel;
+        cv::extractChannel(rawSelection, channel, channelIndex);
+        cv::Scalar mean, standardDeviation;
+        double minimum{}, maximum{};
+        cv::minMaxLoc(channel, &minimum, &maximum);
+        cv::meanStdDev(channel, mean, standardDeviation);
+        output << "  channel " << channelIndex << ": mean=" << std::setprecision(10) << mean[0]
+            << " stddev=" << standardDeviation[0] << " min=" << minimum << " max=" << maximum << '\n';
+    }
+    return true;
+}
+
+// Walks the undo stack down and back up again, so the history is unchanged afterwards.
+void ImageView::printSelectionHistory(std::ostream& output) {
+    std::size_t count = 0;
+    do
+        output << ++count << ". " << viewport << "\n";
+    while (undoLeft());
+    while (redoLeft())
+        ;
+}
+
+void ImageView::printStatus(std::ostream& output) const {
+    output << "colormap: " << (colormapReversed ? "Reverse " : "") << colormapName(colormapIndex) << "="
+        << colormapIndex << "\nSelection: " << viewport << "\n";
+}
+
+// =====================================================================================================================
+// Keys
+// =====================================================================================================================
+
+bool ImageView::handleKey(int key) {
+    if (!isOpen())
+        return false;
+    switch (key) {
+    case 'A':
+        setKeepAspect(!isKeepAspect());
+        showStatus(std::string("Keep aspect ratio: ") + (isKeepAspect() ? "on" : "off"));
+        return true;
+    case 26: // Ctrl-Z
+        if (!undoLeft())
+            showStatus("Nothing to undo: this is the first zoom");
+        return true;
+    case 25: // Ctrl-Y
+        if (!redoLeft())
+            showStatus("Nothing to redo");
+        return true;
+    case 'C':
+        setViewInColor(!isViewInColor());
+        return true;
+    case 'c':
+        setSpectrumColorMap((colormapIndex + 1) % builtinColormapCount(), colormapReversed);
+        showStatus(std::string("Colour map: ") + (colormapReversed ? "reversed " : "") + colormapName(colormapIndex));
+        return true;
+    case 'R':
+        setSpectrumColorMap(colormapIndex, !colormapReversed);
+        showStatus(std::string("Colour map: ") + (colormapReversed ? "reversed " : "") + colormapName(colormapIndex));
+        return true;
+    case 'S':
+        setShowValueSpectrum(!isShowingValueSpectrum());
+        return true;
+    case 'p':
+        printSelectionHistory(std::cout);
+        return true;
+    case 'v':
+        printRawSelectionStatistics(std::cout);
+        return true;
+    case ' ':
+        printStatus(std::cout);
+        return true;
+    case 'O':
+        if (hasClassMap())
+            setClassMapVisible(!isClassMapVisible());
+        return hasClassMap();
+    case 'o': // 25% -> 50% -> 75% -> 100% -> 25%
+        if (hasClassMap()) {
+            setClassOpacity(classOpacity >= 0.99 ? 0.25 : std::min(1.0, classOpacity + 0.25));
+            showStatus("Class map opacity " + std::to_string(cvRound(classOpacity * 100)) + "%");
+        }
+        return hasClassMap();
+    default:
+        return false;
+    }
+}
+
+void ImageView::printKeyHelp(std::ostream& out) const {
+    out << "Image view (" << getTitle()
+        << "): left drag zooms, right drag selects (v prints its raw statistics), right click shows the raw value\n";
+    out << "A - Toggle keeping aspect ratio of selection\n";
+    out << "p - Print the zoom history (undo stack)\n";
+    out << "Ctrl-Z / Ctrl-Y - Undo / redo zoom\n";
+    out << "C - Toggle false-color image; c - next false-color map; R - reverse it; S - toggle the spectrum strip\n";
+    out << "v - Print raw statistics for the right selection, or the current viewport\n";
+    out << "space - Print the colour map and viewport\n";
+    out << "O - Show/hide the class map; o - class map opacity (25/50/75/100%); click a class legend entry to "
+        "hide/show that class\n";
+}
+
+// =====================================================================================================================
+// Drawing and mouse
+// =====================================================================================================================
+
 cv::Point ImageView::convertWindowToImageCoordinates(const cv::Point& point) const {
-    if (viewport.empty() || plotsize.width <= 0 || plotsize.height <= 0) return {};
+    if (viewport.empty() || plotsize.width <= 0 || plotsize.height <= 0)
+        return {};
     return { viewport.x + point.x * viewport.width / plotsize.width,
-    viewport.y + point.y * viewport.height / plotsize.height };
+            viewport.y + point.y * viewport.height / plotsize.height };
 }
 
 cv::Point ImageView::convertImageToWindowCoordinates(const cv::Point& point) const {
-    if (viewport.empty()) return {};
+    if (viewport.empty())
+        return {};
     return { (point.x - viewport.x) * plotsize.width / viewport.width,
-    (point.y - viewport.y) * plotsize.height / viewport.height };
+            (point.y - viewport.y) * plotsize.height / viewport.height };
 }
 
 cv::Mat ImageView::buildBaseView() const {
@@ -221,12 +489,11 @@ cv::Mat ImageView::buildBaseView() const {
         return {};
     cv::Mat resized;
     cv::resize(orig(viewport), resized, plotsize, 0.0, 0.0, cv::INTER_NEAREST);
-    // if (orig.channels() != 1 || !_viewAsColor)
-    //     return resized;
     cv::Mat view;
     if (orig.channels() != 1 || !_viewAsColor) {
         view = resized;
-    } else {
+    }
+    else {
         cv::applyColorMap(resized, view, customColormap);
         if (_showSpectrum) {
             const int spectrumWidth = std::max(5, plotsize.width / 40);
@@ -235,26 +502,15 @@ cv::Mat ImageView::buildBaseView() const {
             cv::Mat ramp(plotsize.height, spectrumWidth, CV_8UC1);
             for (int y = 0; y < ramp.rows; ++y)
                 ramp.row(y).setTo(cv::Scalar(255 - (255 * y) / std::max(1, ramp.rows - 1)));
-            cv::applyColorMap(ramp, output(cv::Rect(plotsize.width, 0, spectrumWidth, plotsize.height)),
-                              customColormap);
+            cv::Mat strip = output(cv::Rect(plotsize.width, 0, spectrumWidth, plotsize.height));
+            cv::applyColorMap(ramp, strip, customColormap);
             view = output;
         }
     }
+    // 'view' is a fresh buffer here (resized or colour-mapped), never 'orig', so it may be drawn into.
+    drawClassMap(view);
     drawPersistentRightSelection(view);
-
     return view;
-//    cv::Mat colored;
-//    cv::applyColorMap(resized, colored, customColormap);
-//    if (!_showSpectrum) return colored;
-//
-//    const int spectrumWidth = std::max(5, plotsize.width / 40);
-//    cv::Mat output(plotsize.height, plotsize.width + spectrumWidth, CV_8UC3);
-//    colored.copyTo(output(cv::Rect(0, 0, colored.cols, colored.rows)));
-//    cv::Mat ramp(plotsize.height, spectrumWidth, CV_8UC1);
-//    for (int y = 0; y < ramp.rows; ++y)
-//        ramp.row(y).setTo(cv::Scalar(255 - (255 * y) / std::max(1, ramp.rows - 1)));
-//    cv::applyColorMap(ramp, output(cv::Rect(plotsize.width, 0, spectrumWidth, plotsize.height)), customColormap);
-//    return output;
 }
 
 void ImageView::drawPersistentRightSelection(cv::Mat& view) const {
@@ -262,30 +518,38 @@ void ImageView::drawPersistentRightSelection(cv::Mat& view) const {
         return;
     const cv::Rect imageSelection = rightSelectionHistory.top();
     const cv::Rect windowSelection(convertImageToWindowCoordinates(imageSelection.tl()),
-                                   convertImageToWindowCoordinates(imageSelection.br()));
-    const cv::Rect plotBounds(0, 0, plotsize.width, plotsize.height);
-    const cv::Rect visibleSelection = windowSelection & plotBounds;
+        convertImageToWindowCoordinates(imageSelection.br()));
+    const cv::Rect visibleSelection = windowSelection & cv::Rect(0, 0, plotsize.width, plotsize.height);
     if (!visibleSelection.empty())
-        cv::rectangle(view, visibleSelection, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+        cv::rectangle(view, visibleSelection, FloatingWindow::colorFor(view, cv::Scalar(255, 255, 255)), 1,
+            cv::LINE_AA);
 }
 
 cv::Mat ImageView::buildOverlay() const {
     cv::Mat overlay = ViewBase::buildOverlay();
-    if (_lDragging && !overlay.empty())
-        cv::rectangle(overlay, cv::Rect(_lbtnLanding, _currPos) & cv::Rect(0, 0, plotsize.width, plotsize.height), cv::Scalar(255, 255, 255));
-    if (_rDragging && !overlay.empty())
-        cv::rectangle(overlay, cv::Rect(_rbtnLanding, _currPos) & cv::Rect(0, 0, plotsize.width, plotsize.height), cv::Scalar(0, 255, 255));
+    if (overlay.empty())
+        return overlay;
+    const cv::Rect plotArea(0, 0, plotsize.width, plotsize.height);
+    if (_lDragging)
+        cv::rectangle(overlay, normrect(_lbtnLanding, _currPos) & plotArea,
+            FloatingWindow::colorFor(overlay, cv::Scalar(255, 255, 255)));
+    if (_rDragging)
+        cv::rectangle(overlay, normrect(_rbtnLanding, _currPos) & plotArea,
+            FloatingWindow::colorFor(overlay, cv::Scalar(0, 255, 255)));
     return overlay;
 }
 
 cv::Rect ImageView::clippedImageRectangle(const cv::Point& first, const cv::Point& second) const {
-    if (orig.empty()) return {};
+    if (orig.empty())
+        return {};
     const cv::Point a = convertWindowToImageCoordinates(first);
     const cv::Point b = convertWindowToImageCoordinates(second);
-    const cv::Rect raw(cv::Point(std::min(a.x, b.x), std::min(a.y, b.y)), cv::Point(std::max(a.x, b.x) + 1, std::max(a.y, b.y) + 1));
+    const cv::Rect raw(cv::Point(std::min(a.x, b.x), std::min(a.y, b.y)),
+        cv::Point(std::max(a.x, b.x) + 1, std::max(a.y, b.y) + 1));
     return raw & cv::Rect(0, 0, orig.cols, orig.rows);
 }
 
+// A drag of at least 3 x 3 image pixels zooms; anything smaller counts as a click.
 void ImageView::onLeftDragDone() {
     const cv::Rect selection = clippedImageRectangle(_lbtnLanding, _currPos);
     if (selection.width < 3 || selection.height < 3) {
@@ -296,9 +560,8 @@ void ImageView::onLeftDragDone() {
         clear(leftSelectionRedo);
         leftSelectionHistory.push(viewport);
         viewport = selection;
-        _viewportChange = true;
         fitPlotToViewport();
-        invalidateView();
+        viewportChanged();
     }
     ViewBase::onLeftDragDone();
 }
@@ -312,464 +575,26 @@ void ImageView::onRightDragDone() {
     else {
         clear(rightSelectionRedo);
         rightSelectionHistory.push(selection);
-        printRawSelectionStatistics(std::cout);
+        // Automatic report: the status window (v prints it to the console on demand).
+        std::ostringstream report;
+        printRawSelectionStatistics(report);
+        showStatus(report.str());
         invalidateView();
     }
     ViewBase::onRightDragDone();
 }
 
-void ImageView::onLeftClick() { ViewBase::onLeftClick(); }
-
-void ImageView::onRightClick() { 
+void ImageView::onRightClick() {
     if (pdata != nullptr && !rightClicks.empty()) {
         const cv::Point coordinate = rightClicks.back();
-        setTitleAddOn("  Click: " + toString(coordinate) + " = " + formatRawValue(*pdata, coordinate));
+        std::string classText;
+        if (hasClassMap() && coordinate.inside(cv::Rect(0, 0, classLabels.cols, classLabels.rows))) {
+            const int c = classLabels.at<int>(coordinate);
+            classText = c >= 0 && c < getClassCount() ? "  class: " + classNames[c] : "  class: none";
+        }
+        const std::string readout = toString(coordinate) + " = " + formatRawValue(*pdata, coordinate) + classText;
+        setTitleAddOn("  Click: " + readout);
+        showStatus("Raw value at " + readout);
     }
-    ViewBase::onRightClick(); 
+    ViewBase::onRightClick();
 }
-
-void ImageView::fitPlotToViewport() {
-    plotsize = maxplotsize;
-    if (_aspectLocked && !viewport.empty()) {
-        const double scale = std::min(static_cast<double>(maxplotsize.width) / viewport.width, static_cast<double>(maxplotsize.height) / viewport.height);
-        plotsize = { std::max(1,cvRound(viewport.width * scale)),std::max(1,cvRound(viewport.height * scale)) };
-    }
-    if (isActive()) cv::resizeWindow(_handle, plotsize);
-}
-
-void ImageView::resetBuffers() {
-    viewport = { 0,0,orig.cols,orig.rows };
-    clear(leftSelectionHistory);
-    clear(leftSelectionRedo);
-    clear(rightSelectionHistory);
-    clear(rightSelectionRedo);
-    fitPlotToViewport();
-}
-
-bool ImageView::undoLeft() {
-    if (leftSelectionHistory.empty()) return false;
-    leftSelectionRedo.push(viewport);
-    viewport = leftSelectionHistory.top();
-    leftSelectionHistory.pop();
-    _viewportChange = true;
-    fitPlotToViewport();
-    invalidateView();
-    return true;
-}
-bool ImageView::redoLeft() {
-    if (leftSelectionRedo.empty()) return false;
-    leftSelectionHistory.push(viewport);
-    viewport = leftSelectionRedo.top();
-    leftSelectionRedo.pop();
-    _viewportChange = true;
-    fitPlotToViewport();
-    invalidateView();
-    return true;
-}
-bool ImageView::undoRight() {
-    if (rightSelectionHistory.empty()) return false;
-    rightSelectionRedo.push(rightSelectionHistory.top());
-    rightSelectionHistory.pop();
-    return true;
-}
-bool ImageView::redoRight() {
-    if (rightSelectionRedo.empty()) return false;
-    rightSelectionHistory.push(rightSelectionRedo.top());
-    rightSelectionRedo.pop();
-    return true;
-}
-
-void ImageView::associateRawData(const cv::Mat* rawData) {
-    pdata = rawData != nullptr && !rawData->empty() ? rawData : nullptr;
-}
-
-void ImageView::clearRawDataAssociation() noexcept {
-    pdata = nullptr;
-}
-
-int ImageView::goModal(const cv::Mat& image) {
-    if (image.empty() && orig.empty()) return -1;
-    startModeless(image);
-    int key = -1;
-    while (isActive() && key == -1) key = updateModeless();
-    endModeless();
-    return key;
-}
-
-void ImageView::startModeless(const cv::Mat& image, bool initialDraw) {
-    if (isActive()) return;
-    if (!image.empty()) {
-        orig = image.clone();
-        setViewInColorAsOriginal();
-        resetBuffers();
-    }
-    if (orig.empty()) return;
-    cv::namedWindow(_handle, cv::WINDOW_NORMAL);
-    markWindowCreated(true);
-    cv::setWindowTitle(_handle, _title);
-    cv::setMouseCallback(_handle, _processMouse ? mouseCallback : nullptr, _processMouse ? this : nullptr);
-    fitPlotToViewport();
-    if (initialDraw) {
-        invalidateView();
-        updateView();
-    }
-}
-
-int ImageView::updateModeless(const cv::Mat& image, bool processKeyboard) {
-    if (!isActive()) return -1;
-    if (!image.empty()) {
-        orig = image.clone();
-        resetBuffers();
-        _viewportChange = true;
-        invalidateView();
-    }
-    fireMouseEvents();
-    if (_redrawBase || _redrawOverlay || _lDragging || _rDragging) updateView();
-    return processKeyboard ? cv::waitKey(10) : -1;
-}
-
-int ImageView::endModeless() {
-    if (!isActive()) return -1;
-    const int key = cv::waitKey(1);
-    cv::destroyWindow(_handle);
-    markWindowCreated(false);
-    _redrawBase = _redrawOverlay = _mouseMoved = _lDragging = _rDragging = false;
-    _lDraggingDone = _rDraggingDone = _lClick = _rClick = false;
-    return key;
-}
-
-//ImageView::ImageView(const std::string& wndHandle)
-//    : title(wndHandle)
-//    , handle(wndHandle)
-//    , _trackMouse(false)
-//    , _showMouseTracking(false)
-//    , maxplotsize(cv::Size(1600, 900))
-//    , plotsize(cv::Size(1600, 900))
-//    , isModal(false)
-//    , aspectLocked(false)
-//    , _viewAsColor(false)
-//    , _showSpectrum(false)
-//    , redrawBase(false)
-//    , redrawOverlay(false)
-//    , mouseMoved(false)
-//    , lDragging(false)
-//    , rDragging(false)
-//    , lClick(false)
-//    , rClick(false)
-//    , _viewportChange(false)
-//    , _viewOptionChange(false)
-//{
-//    customColormap.create(256, 1, CV_8UC3);
-//    setSpectrumColorMap(0);
-//}
-//
-//ImageView::~ImageView() {
-//
-//}
-//void ImageView::_mcb(int e, int x, int y, int f, void* p) {
-//    ImageView* pw = (ImageView*)p;
-//    if (pw->_trackMouse) {
-//        cv::Point pt(x, y);
-//        cv::Point pti(pw->convertWindowToImageCoordinates(pt));
-//        if (e == cv::EVENT_MOUSEMOVE) {
-//            if (pw->_showMouseTracking) {  //Mouse location debug output on window title
-//                cv::setWindowTitle(pw->handle, pw->title + " RAW: " + toString(pt) + " IMG: " + toString(pti));
-//            }
-//            else {  //Standard setting for descendant notification
-//                pw->mouseMoved = true;
-//            }
-//            pw->currPos = pt;
-//        }
-//        else if (e == cv::EVENT_LBUTTONDOWN) {
-//            pw->lbtnLanding = pt;
-//            pw->lDraggingDone = false;
-//            pw->lDragging = true;
-//        }
-//        else if (e == cv::EVENT_LBUTTONUP) {
-//            pw->lDragging = false;
-//            pw->redrawBase = true;
-//            cv::Rect lrcti(normrect(pw->convertWindowToImageCoordinates(pw->lbtnLanding), pti));
-//            if (lrcti.x < 0) lrcti.x = 0;
-//            if (lrcti.y < 0) lrcti.y = 0;
-//            if (lrcti.br().x >= pw->orig.cols) lrcti.width -= lrcti.br().x - pw->orig.cols + 1;
-//            if (lrcti.br().y >= pw->orig.rows) lrcti.height -= lrcti.br().y - pw->orig.rows + 1;
-//            //std::cout << pw->getTitle() << ": lrcti [" << lrcti.x << "," << lrcti.y << "," << lrcti.width << "," << lrcti.height << ":=" << toString(lrcti) << "\n";
-//            if (lrcti.width >= 0 && lrcti.height >= 0) {
-//                if (lrcti.width < 3 && lrcti.height < 3) {
-//                    pw->lptLst.push_back(pt);
-//                    pw->lClick = true;
-//                }
-//                else {
-//                    while (!pw->lselectBuff.empty()) pw->lselectBuff.pop();
-//                    pw->lselectHist.push(pw->viewport);
-//                    pw->viewport = lrcti;
-//                    pw->_viewportChange = true;
-//                    pw->lDraggingDone = true;
-//                }
-//            }
-//        }
-//        else if (e == cv::EVENT_RBUTTONDOWN) {
-//            pw->rbtnLanding = pt;
-//            pw->rDraggingDone = false;
-//            pw->rDragging = true;
-//        }
-//        else if (e == cv::EVENT_RBUTTONUP) {
-//            //cv::Rect rrct(normrect(pw->rbtnLanding, pti));
-//            pw->rDragging = false;
-//            cv::Rect rrcti(normrect(pw->convertWindowToImageCoordinates(pw->rbtnLanding), pti));
-//            if (rrcti.x < 0) rrcti.x = 0;
-//            if (rrcti.y < 0) rrcti.y = 0;
-//            if (rrcti.br().x >= pw->orig.cols) rrcti.width -= rrcti.br().x - pw->orig.cols + 1;
-//            if (rrcti.br().y >= pw->orig.rows) rrcti.height -= rrcti.br().y - pw->orig.rows + 1;
-//            if (rrcti.width >= 0 && rrcti.height >= 0) {
-//                if (rrcti.width < 3 && rrcti.height < 3) {
-//                    pw->rptLst.push_back(pt);
-//                    pw->rClick = true;
-//                }
-//                else {
-//                    while (!pw->rselectBuff.empty()) pw->rselectBuff.pop();
-//                    pw->rselectHist.push(rrcti);
-//                    pw->rDraggingDone = true;
-//                }
-//            }
-//        }
-//    }
-//}
-//
-//cv::Mat ImageView::buildBaseView() const {
-//    cv::Mat view;
-//    if (orig.channels() == 1 && _viewAsColor) {
-//        if (_showSpectrum) {
-//            cv::Mat specgray(plotsize.height, (plotsize.width > 200 ? plotsize.width / 40 : 5), CV_8UC1);
-//            for (int i = 0; i < specgray.rows; ++i) {
-//                double pxval = 255.0 * i / specgray.rows;
-//                cv::line(specgray, { 0,specgray.rows - i - 1 }, { specgray.cols - 1,specgray.rows - i - 1 }, { pxval });
-//            }
-//            view.create(plotsize.height, plotsize.width + specgray.cols, CV_8UC3);
-//            cv::applyColorMap(specgray, view({ plotsize.width,0,specgray.cols,specgray.rows }), customColormap);
-//        }
-//        else view.create(plotsize, CV_8UC3);
-//        cv::Mat viewplot;
-//        cv::resize(orig(viewport), viewplot, plotsize);
-//        cv::applyColorMap(viewplot, view({ 0,0,viewplot.cols,viewplot.rows }), customColormap);
-//    }
-//    else
-//        cv::resize(orig(viewport), view, plotsize);
-//    return view;
-//}
-//
-//cv::Mat ImageView::buildOverlay() const {
-//    cv::Mat over = viewCache.clone();
-//    cv::rectangle(over, normrect(lbtnLanding, currPos), cv::Scalar(255, 255, 255));
-//    return over;
-//}
-//
-//void ImageView::updateView() {
-//    if (!isActive()) return;
-//    if (redrawBase) viewCache = buildBaseView();
-//    redrawBase = false;
-//
-//    if (redrawOverlay) cv::imshow(handle, buildOverlay());
-//    else cv::imshow(handle, viewCache);
-//    //updateView(redraw, lDragging);
-//    //redraw = false;
-//}
-//
-//void ImageView::fireMouseEvents() {
-//    if (mouseMoved) onMouseMove();
-//    if (lClick) onLeftClick();
-//    if (lDraggingDone) onLeftDragDone();
-//    if (rClick) onRightClick();
-//    if (rDraggingDone) onRightDragDone();
-//}
-//
-//void ImageView::resetBuffers() {
-//    viewport = cv::Rect(0, 0, orig.cols, orig.rows);
-//    while (!lselectHist.empty()) lselectHist.pop();
-//    while (!lselectBuff.empty()) lselectBuff.pop();
-//    while (!rselectHist.empty()) rselectHist.pop();
-//    while (!rselectBuff.empty()) rselectBuff.pop();
-//    plotsize = maxplotsize;
-//}
-//
-//cv::Rect ImageView::getCurrentRightSelectRect() const {
-//    if (rselectHist.empty()) return cv::Rect();
-//    return rselectHist.top();
-//}
-//
-//void ImageView::setTitle(const std::string& wndTitle) {
-//    title = wndTitle;
-//    if (isActive()) cv::setWindowTitle(handle, title);
-//}
-//
-//void ImageView::setTitleAddOn(const std::string& addon) const {
-//    if (isActive()) cv::setWindowTitle(handle, title + addon);
-//}
-//
-////void ImageView::setShowValueSpectrum(bool show) {
-////    if (show != _showSpectrum) {
-////        _viewOptionChange = true;
-////        redrawBase = true;
-////    }
-////    _showSpectrum = show;
-////}
-//
-//void ImageView::setSpectrumColorMap(int colormap, bool reverse) {
-//    colormap = std::abs(colormap) % cv::COLORMAP_DEEPGREEN;
-//    cv::Mat specgray(256, 1, CV_8UC1), spectrum;
-//    for (uint i = 0; i < 256; i++) specgray.at<uchar>(i) = (uchar)(reverse ? (255 - i) : i);
-//    cv::applyColorMap(specgray, spectrum, colormap);
-//    setSpectrumColorMap(spectrum);
-//}
-//
-//void ImageView::setSpectrumColorMap(cv::Mat colormap) {
-//    if (colormap.empty() || colormap.rows != 256) return;
-//    bool isnew = true;
-//    for (int c = 0; c < 256; c++) {
-//        if (colormap.at<cv::Vec3b>(c) != customColormap.at<cv::Vec3b>(c)) {
-//            isnew = false;
-//            customColormap.at<cv::Vec3b>(c) = colormap.at<cv::Vec3b>(c);
-//        }
-//    }
-//    if (!isnew) {
-//        _viewOptionChange = true;
-//        //invalidateView();
-//    }
-//}
-//
-//void ImageView::setViewInColor(bool viewAsColor) {
-//    if (viewAsColor != _viewAsColor) {
-//        _viewOptionChange = true;
-//        redraw = true;
-//    }
-//    _viewAsColor = viewAsColor;
-//}
-//
-//void ImageView::setViewInColorAsOriginal() {
-//    if (_viewAsColor != (orig.channels() >= 3)) {
-//        _viewOptionChange = true;
-//        redraw = true;
-//    }
-//    _viewAsColor = (orig.channels() >= 3);
-//}
-//
-//void ImageView::setMouseInputProcessing(bool processMouseInput, bool showCoordinates) {
-//    _showMouseTracking = showCoordinates;
-//    _trackMouse = processMouseInput || showCoordinates;
-//}
-//
-//bool ImageView::undoLeft() {
-//    if (!lselectHist.empty()) {
-//        lselectBuff.push(viewport);
-//        viewport = lselectHist.top();
-//
-//        lselectHist.pop();
-//        _viewportChange = true;
-//        redraw = true;
-//        return true;
-//    }
-//    return false;
-//}
-//bool ImageView::redoLeft() {
-//    if (!lselectBuff.empty()) {
-//        lselectHist.push(viewport);
-//        viewport = lselectBuff.top();
-//
-//        lselectBuff.pop();
-//        _viewportChange = true;
-//        redraw = true;
-//        return true;
-//    }
-//    return false;
-//}
-//bool ImageView::undoRight() {
-//    if (!rselectHist.empty()) {
-//        rselectBuff.push(rselectHist.top());
-//        rselectHist.pop();
-//        return true;
-//    }
-//    return false;
-//}
-//bool ImageView::redoRight() {
-//    if (!rselectBuff.empty()) {
-//        rselectHist.push(rselectBuff.top());
-//        rselectBuff.pop();
-//        return true;
-//    }
-//    return false;
-//}
-//
-//bool ImageView::hasViewportChanged() {
-//    if (_viewportChange) {
-//        _viewportChange = false;
-//        return true;
-//    }
-//    return false;
-//}
-//
-//bool ImageView::hasViewOptionChanged() {
-//    if (_viewOptionChange) {
-//        _viewOptionChange = false;
-//        return true;
-//    }
-//    return false;
-//}
-//
-//int ImageView::goModal(cv::Mat img) {
-//    if (orig.empty() && img.empty()) return -1;
-//    isModal = true;
-//    if (img.empty()) startModeless();
-//    else startModeless(img);
-//    int kk = -1;
-//    do {
-//        kk = updateModeless();
-//    } while (kk == -1);
-//    endModeless();
-//    isModal = false;
-//    return kk;
-//}
-//
-//void ImageView::startModeless(cv::Mat img, bool doInitDraw) {
-//    if (!isActive() && (!img.empty() || !orig.empty())) {
-//        redraw = _viewportChange = _viewOptionChange = false;
-//        cv::namedWindow(handle, cv::WINDOW_NORMAL);
-//        if (_trackMouse && orig.empty()) cv::setMouseCallback(handle, _mcb, this);
-//        if (!img.empty()) {
-//            orig = img;
-//            setViewInColorAsOriginal();
-//            resetBuffers();
-//        }
-//        cv::setWindowTitle(handle, title);
-//        if (doInitDraw) {
-//            redraw = true;
-//            updateView();
-//        }
-//    }
-//}
-//int ImageView::updateModeless(cv::Mat img, bool procKeyboard) {
-//    if (isActive()) {
-//        if (!img.empty()) {
-//            orig = img;
-//            resetBuffers();
-//            _viewportChange = true;
-//            redraw = true;
-//            updateView();
-//        }
-//        else if (redraw || lDragging) {
-//            updateView();
-//        }
-//        fireMouseEvents();
-//        if (procKeyboard) return cv::waitKey(10);
-//    }
-//    return -1;
-//}
-//int ImageView::endModeless() {
-//    int kk = -1;
-//    if (isActive()) {
-//        kk = cv::waitKey(10);
-//        cv::destroyWindow(handle);
-//    }
-//    redraw = _viewOptionChange = _viewportChange = mouseMoved = false;
-//    lDragging = lDraggingDone = lClick = rDragging = rDraggingDone = rClick = false;
-//    return kk;
-//}

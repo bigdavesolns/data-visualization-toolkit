@@ -1,50 +1,217 @@
 #pragma once
+
+// helpers.h : small, dependency-free utilities that any view or tool may need. Header-only on purpose: nothing here
+// owns state, and everything is cheap enough to inline.
+
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <iomanip>
+#include <iostream>
 #include <ostream>
 #include <sstream>
 #include <string>
 
 #include <opencv2/imgproc.hpp>
 
-inline cv::Rect normrect(const cv::Point& a, const cv::Point& b) {
-    return cv::Rect(cv::Point(std::min(a.x, b.x), std::min(a.y, b.y)), cv::Point(std::max(a.x, b.x), std::max(a.y, b.y)));
-}
-inline cv::Rect normrect(const cv::Rect& r) { return normrect(r.tl(), r.br()); }
-inline cv::Rect normrect(const cv::Point& point, const cv::Size& size) { return normrect(point, cv::Rect(point, size).br()); }
-inline cv::Rect normrect(const cv::Point& point, int x, int y) { return normrect(point, cv::Point(x, y)); }
+// ---------------------------------------------------------------------------------------------------------------------
+// Verbosity
+// ---------------------------------------------------------------------------------------------------------------------
+//
+// Two kinds of output:
+//   - what the user asked for with a key (help, statistics, model tables, a report the key exists to print): written
+//     straight to the console, always;
+//   - status text: progress notes ("fitting..."), automatic reports (after a mouse selection, a zoom, a data switch),
+//     acknowledgements of a key (a new setting, why a key could not do its job), and extra detail after a key's own
+//     result. Shown in the status window of the view it concerns (ViewBase::showStatus), and copied to the console
+//     only when verbose (the -v option) - or, for the answer to a key, when that view's window is closed and so cannot
+//     show it. status() is the console side of this for text that has no view to go to.
 
-inline std::ostream& operator<<(std::ostream& os, const cv::Point& p) { return os << "(" << p.x << "," << p.y << ")"; }
-inline std::ostream& operator<<(std::ostream& os, const cv::Size& s) { return os << "[" << s.width << "x" << s.height << "]"; }
-inline std::ostream& operator<<(std::ostream& os, const cv::Rect& r) { return os << r.tl() << "-" << r.br() << " " << r.size(); }
-template<typename T> inline std::string toString(const T& value) { std::ostringstream stream; stream << value; return stream.str(); }
-inline cv::Size toSize(const cv::Mat& image) { return { image.cols, image.rows }; }
+inline bool& verbosityFlag() noexcept {
+    static bool verbose = false;
+    return verbose;
+}
+inline void setVerbose(bool verbose) noexcept {
+    verbosityFlag() = verbose;
+}
+inline bool isVerbose() noexcept {
+    return verbosityFlag();
+}
+// A stream that discards everything written to it (it has no buffer, so every write fails silently).
+inline std::ostream& nullStream() {
+    static std::ostream discard(nullptr);
+    return discard;
+}
+// 'target' when verbose, otherwise nullStream(): where status text goes.
+inline std::ostream& status(std::ostream& target = std::cout) {
+    return isVerbose() ? target : nullStream();
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------------------------------------------------
+
+// Rectangle spanned by two corners given in any order.
+inline cv::Rect normrect(const cv::Point& a, const cv::Point& b) {
+    return cv::Rect(cv::Point(std::min(a.x, b.x), std::min(a.y, b.y)),
+        cv::Point(std::max(a.x, b.x), std::max(a.y, b.y)));
+}
+inline cv::Rect normrect(const cv::Rect& r) {
+    return normrect(r.tl(), r.br());
+}
+inline cv::Rect normrect(const cv::Point& point, const cv::Size& size) {
+    return normrect(point, cv::Rect(point, size).br());
+}
+inline cv::Rect normrect(const cv::Point& point, int x, int y) {
+    return normrect(point, cv::Point(x, y));
+}
+
+// 'point' moved to the nearest pixel inside an image of 'size'.
+inline cv::Point clampToSize(const cv::Point& point, const cv::Size& size) {
+    return { std::clamp(point.x, 0, std::max(0, size.width - 1)), std::clamp(point.y, 0, std::max(0, size.height - 1)) };
+}
+
+inline cv::Size toSize(const cv::Mat& image) {
+    return { image.cols, image.rows };
+}
+
+// True when the button came up within 'tolerance' pixels of where it went down: a click rather than a drag.
+inline bool isClick(const cv::Point& down, const cv::Point& up, int tolerance = 3) {
+    return std::abs(up.x - down.x) < tolerance && std::abs(up.y - down.y) < tolerance;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------------------------------------------------
+
+inline std::ostream& operator<<(std::ostream& os, const cv::Point& p) {
+    return os << "(" << p.x << "," << p.y << ")";
+}
+inline std::ostream& operator<<(std::ostream& os, const cv::Size& s) {
+    return os << "[" << s.width << "x" << s.height << "]";
+}
+inline std::ostream& operator<<(std::ostream& os, const cv::Rect& r) {
+    return os << r.tl() << "-" << r.br() << " " << r.size();
+}
+template <typename T> inline std::string toString(const T& value) {
+    std::ostringstream stream;
+    stream << value;
+    return stream.str();
+}
+
+// Fixed-point with 'decimals' digits, or "n/a" for NaN / infinity (e.g. a metric that is undefined).
+inline std::string formatFixed(double value, int decimals) {
+    if (!std::isfinite(value))
+        return "n/a";
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(decimals) << value;
+    return out.str();
+}
+
+// 'digits' significant digits, or "n/a": for scale-dependent values whose magnitude follows the data.
+inline std::string formatSignificant(double value, int digits) {
+    if (!std::isfinite(value))
+        return "n/a";
+    std::ostringstream out;
+    out << std::setprecision(digits) << value;
+    return out.str();
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Colour maps
+// ---------------------------------------------------------------------------------------------------------------------
+
+// Number of built-in cv::COLORMAP_* values (0 .. count - 1) in the OpenCV these headers belong to.
+constexpr int builtinColormapCount() noexcept {
+    return cv::COLORMAP_DEEPGREEN + 1;
+}
+
+// A colour for category 'index' (BGR): sixteen hues, bright enough for dark backgrounds and distinct over images. The
+// first few (blue, orange, green, red) are the most distinct, since most uses need only a handful; the later ones fill
+// the gaps between them. Used for regression stages and classes alike, so the n-th of either gets the same colour.
+inline cv::Scalar categoricalColor(std::size_t index) {
+    static const cv::Scalar palette[] = {
+        { 255, 170, 70 },  // blue
+        { 40, 160, 255 },  // orange
+        { 90, 215, 90 },   // green
+        { 90, 90, 250 },   // red
+        { 240, 120, 200 }, // violet
+        { 70, 225, 240 },  // yellow
+        { 230, 220, 60 },  // cyan
+        { 190, 150, 255 }, // pink
+        { 120, 170, 200 }, // tan
+        { 210, 210, 210 }, // light grey
+        { 60, 255, 180 },  // lime
+        { 255, 90, 255 },  // magenta
+        { 160, 160, 40 },  // teal
+        { 120, 140, 255 }, // salmon
+        { 255, 220, 160 }, // pale blue
+        { 40, 200, 200 },  // olive
+    };
+    return palette[index % (sizeof(palette) / sizeof(palette[0]))];
+}
+
+inline const char* colormapName(int colormap) noexcept {
+    switch (colormap) {
+    case cv::COLORMAP_AUTUMN:
+        return "Autumn";
+    case cv::COLORMAP_BONE:
+        return "Bone";
+    case cv::COLORMAP_JET:
+        return "Jet";
+    case cv::COLORMAP_WINTER:
+        return "Winter";
+    case cv::COLORMAP_RAINBOW:
+        return "Rainbow";
+    case cv::COLORMAP_OCEAN:
+        return "Ocean";
+    case cv::COLORMAP_SUMMER:
+        return "Summer";
+    case cv::COLORMAP_SPRING:
+        return "Spring";
+    case cv::COLORMAP_COOL:
+        return "Cool";
+    case cv::COLORMAP_HSV:
+        return "HSV";
+    case cv::COLORMAP_PINK:
+        return "Pink";
+    case cv::COLORMAP_HOT:
+        return "Hot";
+    case cv::COLORMAP_PARULA:
+        return "Parula";
+    case cv::COLORMAP_MAGMA:
+        return "Magma";
+    case cv::COLORMAP_INFERNO:
+        return "Inferno";
+    case cv::COLORMAP_PLASMA:
+        return "Plasma";
+    case cv::COLORMAP_VIRIDIS:
+        return "Viridis";
+    case cv::COLORMAP_CIVIDIS:
+        return "Cividis";
+    case cv::COLORMAP_TWILIGHT:
+        return "Twilight";
+    case cv::COLORMAP_TWILIGHT_SHIFTED:
+        return "Twilight Shifted";
+    case cv::COLORMAP_TURBO:
+        return "Turbo";
+    case cv::COLORMAP_DEEPGREEN:
+        return "DeepGreen";
+    default:
+        return "Unknown";
+    }
+}
 
 inline std::ostream& ppColormap(std::ostream& os, int colormap) {
-    switch (colormap) {
-    case cv::COLORMAP_AUTUMN:            os << "Autumn"; break;
-    case cv::COLORMAP_BONE:              os << "Bone"; break;
-    case cv::COLORMAP_JET:               os << "Jet"; break;
-    case cv::COLORMAP_WINTER:            os << "Winter"; break;
-    case cv::COLORMAP_RAINBOW:           os << "Rainbow"; break;
-    case cv::COLORMAP_OCEAN:             os << "Ocean"; break;
-    case cv::COLORMAP_SUMMER:            os << "Summer"; break;
-    case cv::COLORMAP_SPRING:            os << "Spring"; break;
-    case cv::COLORMAP_COOL:              os << "Cool"; break;
-    case cv::COLORMAP_HSV:               os << "HSV"; break;
-    case cv::COLORMAP_PINK:              os << "Pink"; break;
-    case cv::COLORMAP_HOT:               os << "Hot"; break;
-    case cv::COLORMAP_PARULA:            os << "Parula"; break;
-    case cv::COLORMAP_MAGMA:             os << "Magma"; break;
-    case cv::COLORMAP_INFERNO:           os << "Inferno"; break;
-    case cv::COLORMAP_PLASMA:            os << "Plasma"; break;
-    case cv::COLORMAP_VIRIDIS:           os << "Viridis"; break;
-    case cv::COLORMAP_CIVIDIS:           os << "Cividis"; break;
-    case cv::COLORMAP_TWILIGHT:          os << "Twilight"; break;
-    case cv::COLORMAP_TWILIGHT_SHIFTED:  os << "Twilight Shifted"; break;
-    case cv::COLORMAP_TURBO:             os << "Turbo"; break;
-    case cv::COLORMAP_DEEPGREEN:         os << "DeepGreen"; break;
-    default:                             os << "Unknown (" << colormap << ')'; break;
-    }
+    return os << colormapName(colormap);
+}
 
-    return os;
+// A 256 x 1 CV_8UC3 lookup table for a built-in colour map, optionally reversed (255 maps to the colour of 0).
+inline cv::Mat colormapTable(int colormap, bool reverse = false) {
+    cv::Mat ramp(256, 1, CV_8UC1);
+    for (int i = 0; i < 256; ++i)
+        ramp.at<uchar>(i, 0) = static_cast<uchar>(reverse ? 255 - i : i);
+    cv::Mat table;
+    cv::applyColorMap(ramp, table, std::clamp(colormap, 0, builtinColormapCount() - 1));
+    return table;
 }

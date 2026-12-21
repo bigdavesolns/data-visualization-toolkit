@@ -1,13 +1,168 @@
 #pragma once
-#include <stack>
+
+#include <cstdint>
 #include <iosfwd>
+#include <memory>
+#include <stack>
+#include <string>
 #include <vector>
 
 #include "ViewBase.h"
 
-
-
+// Shows an image (grey or colour), with zooming and selections:
+//   - left drag zooms to the dragged rectangle (undo / redo with Ctrl-Z / Ctrl-Y);
+//   - right drag marks a selection (kept as a white frame) and shows its raw-data statistics in the status window;
+//     v prints them to the console;
+//   - right click shows the raw value under the mouse in the window title and the status window (on a floating
+//     window, a right click hides that window instead; see ViewBase);
+//   - a grey image can be false-coloured with any colour map (built-in or custom), with an optional value spectrum
+//     strip at the right edge;
+//   - with keep-aspect on, the window takes the zoomed region's aspect ratio.
+//
+// Raw data. The image shown is usually a display version of some data (normalized to 8 bits, say). associateRawData()
+// links the original, same-sized matrix, so statistics and click readouts report the real values.
+//
+// Followers. Other views (HistoView) follow what this one shows: getViewportImage() is the zoomed region, and the
+// version counters tell a follower that something changed since it last looked, without consuming the change, so
+// any number of followers can watch the same view.
+//
+// Class map. A label image (one class per pixel, e.g. from Classification.h) can be drawn over the image, one colour
+// per class, blended at an adjustable opacity, with a legend (a floating window, top left) whose entries switch
+// classes on and off.
+//
+// Settings changed by key (aspect, colour map, opacity) are acknowledged in the status window.
+//
+// Keys (while open): A aspect, Ctrl-Z / Ctrl-Y undo / redo zoom, C false colour, c next colour map, R reverse it,
+// S spectrum strip, p print the zoom history, v raw statistics, space print colour map and viewport, O show / hide the
+// class map, o class map opacity.
 class ImageView : public ViewBase {
+public:
+    explicit ImageView(const std::string& windowHandle = "imageview");
+
+    // --- Image ----------------------------------------------------------------------------------------------------
+    // Replaces the image (copied), resets zoom and selections, and colours it as the original
+    // (setViewInColorAsOriginal).
+    void setImage(const cv::Mat& image);
+    bool hasImage() const noexcept {
+        return !orig.empty();
+    }
+    const cv::Mat& getImage() const noexcept { // the whole image, as given
+        return orig;
+    }
+    void associateRawData(const cv::Mat* rawData); // non-owning; must stay alive (and the same size) while associated
+    void clearRawDataAssociation() noexcept;
+    bool hasAssociatedRawData() const noexcept;
+    const cv::Mat* getAssociatedRawData() const noexcept;
+
+    // --- View options ---------------------------------------------------------------------------------------------
+    void setShowValueSpectrum(bool show);
+    bool isShowingValueSpectrum() const noexcept {
+        return _showSpectrum;
+    }
+    void setSpectrumColorMap(int colormap, bool reverse = false); // a built-in cv::COLORMAP_*
+    void setSpectrumColorMap(const cv::Mat& colormap);            // 256 entries, CV_8UC3
+    cv::Mat getSpectrumColorMap() const;
+    int getColormapIndex() const noexcept { // the built-in map last chosen (also while a custom one is shown)
+        return colormapIndex;
+    }
+    bool isColormapReversed() const noexcept {
+        return colormapReversed;
+    }
+    void setViewInColor(bool viewAsColor);
+    void setViewInColorAsOriginal();
+    bool isViewInColor() const noexcept {
+        return _viewAsColor;
+    }
+    void setKeepAspect(bool keep);
+    bool isKeepAspect() const noexcept {
+        return _aspectLocked;
+    }
+    void setMaximumWindowSize(cv::Size size);
+
+    // --- Zoom and selections --------------------------------------------------------------------------------------
+    cv::Rect getCurrentLeftSelectRect() const noexcept { // the viewport
+        return viewport;
+    }
+    cv::Rect getCurrentRightSelectRect() const;
+    bool undoLeft();
+    bool redoLeft();
+    bool undoRight();
+    bool redoRight();
+    void clearRightSelection();
+
+    cv::Mat getViewImage() const;     // what the window shows
+    cv::Mat getViewportImage() const; // the zoomed region of the image, unscaled
+
+    // Change counters for followers: compare with the value seen last time.
+    std::uint64_t getViewportVersion() const noexcept { // image or zoom
+        return viewportVersion;
+    }
+    std::uint64_t getViewOptionVersion() const noexcept { // colour map, colouring, spectrum
+        return viewOptionVersion;
+    }
+
+    // --- Class map ------------------------------------------------------------------------------------------------
+    // 'labels': CV_32SC1, the image's size, class index per pixel (-1 = unclassified). 'names' label the legend (one
+    // per class; the class count is names.size()); 'colors' default to categoricalColor (helpers.h). Shown at once.
+    void setClassMap(const cv::Mat& labels, const std::vector<std::string>& names, std::vector<cv::Scalar> colors = {});
+    void clearClassMap();
+    bool hasClassMap() const noexcept {
+        return !classLabels.empty();
+    }
+    const cv::Mat& getClassMap() const noexcept {
+        return classLabels;
+    }
+    int getClassCount() const noexcept {
+        return static_cast<int>(classNames.size());
+    }
+    const std::vector<cv::Scalar>& getClassColors() const noexcept {
+        return classColors;
+    }
+    void setClassMapVisible(bool visible);
+    bool isClassMapVisible() const noexcept {
+        return classMapVisible;
+    }
+    void setClassOpacity(double opacity); // 0 (invisible) .. 1 (opaque)
+    double getClassOpacity() const noexcept {
+        return classOpacity;
+    }
+    void setClassVisible(std::size_t index, bool visible); // also the legend's click toggle
+    bool isClassVisible(std::size_t index) const noexcept {
+        return index < classHidden.size() && !classHidden[index];
+    }
+
+    // --- Reports --------------------------------------------------------------------------------------------------
+    // Uses the right-drag selection when there is one, otherwise the viewport. False when no raw data is available.
+    bool printRawSelectionStatistics(std::ostream& output) const;
+    void printSelectionHistory(std::ostream& output); // the zoom undo stack, newest first
+    void printStatus(std::ostream& output) const;     // colour map and viewport
+
+    bool handleKey(int key) override;
+    void printKeyHelp(std::ostream& out) const override;
+
+protected:
+    cv::Mat orig;           // the image as given
+    cv::Rect viewport;      // the zoomed region
+    cv::Mat customColormap; // 256 x 1 CV_8UC3 false-colour table
+
+    bool canOpen() const override; // needs an image
+    void onOpened() override;
+    cv::Mat buildBaseView() const override;
+    cv::Mat buildOverlay() const override;
+    cv::Point convertWindowToImageCoordinates(const cv::Point& point) const override;
+    cv::Point convertImageToWindowCoordinates(const cv::Point& point) const override;
+    void onLeftDragDone() override;
+    void onRightDragDone() override;
+    void onRightClick() override;
+
+    void resetBuffers();
+    void fitPlotToViewport();
+    cv::Rect clippedImageRectangle(const cv::Point& first, const cv::Point& second) const;
+    void drawPersistentRightSelection(cv::Mat& view) const;
+    void viewportChanged();
+    void viewOptionsChanged();
+    void drawClassMap(cv::Mat& view) const;
+
 private:
     std::vector<cv::Point> leftClicks;
     std::vector<cv::Point> rightClicks;
@@ -18,158 +173,17 @@ private:
     bool _aspectLocked{ false };
     bool _viewAsColor{ false };
     bool _showSpectrum{ false };
-    bool _viewportChange{ false };
-    bool _viewOptionChange{ false };
+    int colormapIndex{ cv::COLORMAP_JET };
+    bool colormapReversed{ false };
+    std::uint64_t viewportVersion{ 0 };
+    std::uint64_t viewOptionVersion{ 0 };
+    const cv::Mat* pdata{ nullptr };
 
-    int builtinColormapCount{ 21 };
-
-    const cv::Mat* pdata{nullptr};
-
-public:
-    explicit ImageView(const std::string& windowHandle = "imageview");
-    ~ImageView() override = default;
-
-//private:
-//    std::vector<cv::Point> lptLst, rptLst; //list of mouse button clicks
-//    std::stack<cv::Rect> lselectHist, lselectBuff; //left mouse button drag history and buffer (undo & redo)
-//    std::stack<cv::Rect> rselectHist, rselectBuff; //right ...
-//
-//    //bool _trackMouse; //whether to process mouse messages
-//    //bool _showMouseTracking; //whether to display real-time mouse location in window title
-//    bool aspectLocked; //whether to lock the aspect ratio of the current viewport
-//    //bool isModal; //determines if this context is a simple modal window
-//    bool _viewAsColor; //apply false-color to grayscale images (ignored if source image is already color)
-//    bool _showSpectrum; //plot spectrum on right of image if displaying false-color
-//    //bool redrawBasel; //internal signal for a window drawing update; rebuilds viewCache
-//    //bool redrawOverlay; //internal signal to draw the current overlay on top of viewCache
-//    //bool mouseMoved; //onMouseMove flag for lossy tracking
-//    //bool mouseDrag; //left mouse button down but not released yet; also signals for overlay drawing operations
-//
-//    //The following signals are for descendant views ONLY
-//    bool _viewportChange; //external signal: change due to new image or zoom (either new drag-select or undo/redo)
-//    bool _viewOptionChange; //external signal: change due to view options only
-//    //bool lClick;
-//    //bool rClick;
-//    //bool lDragging;
-//    //bool lDraggingDone;
-//    //bool rDragging;
-//    //bool rDraggingDone;
-
-
-//private:
-
-    //mouse callback fn for OpenCV window
-    //static void _mcb(int e, int x, int y, int f, void* p);
-
-    //the window view drawing fn, meant to be overwritten in descendants for their particular views
-    //this standard view supports grayscale colorization and zooming to currently left-selected viewport
-    //As implemented, only handles mouse drag events, such as zooming. Descendant expected to override this
-    //virtual void updateView();
-    //void fireMouseEvents();
-
-//protected:
-    //coordinate conversion helpers
-    //virtual inline cv::Point convertWindowToImageCoordinates(const cv::Point& pt) const {
-    //    return cv::Point(viewport.x + (int)((double)pt.x / (double)plotsize.width * (double)viewport.width)
-    //        , viewport.y + (int)((double)pt.y / (double)plotsize.height * (double)viewport.height));
-    //}
-    //virtual inline cv::Point convertImageToWindowCoordinates(const cv::Point& pt) const {
-    //    return cv::Point((int)((double)(pt.x - viewport.x) / (double)viewport.width * (double)plotsize.width)
-    //        , (int)((double)(pt.y - viewport.y) / (double)viewport.height * (double)plotsize.height));
-    //}
-    //Remnant kept in to show current attempt at aspect-aware zooming
-    //void zoom() {
-    //    plotsize = maxplotsize;
-    //    if (aspectLocked) {
-    //        double vpar = (double)viewport.width / viewport.height;
-    //        if (vpar < 1.0) plotsize.width = (int)(vpar * maxplotsize.width);
-    //        else if (vpar > 1.0) plotsize.height = (int)((double)maxplotsize.height / vpar);
-    //    }
-    //    cv::resizeWindow(handle, plotsize);
-    //    updateView();
-    //}
-
-    //operations
-    //an intermediary update that just allows descendants to update what they according to their own context
-    //void invalidateView(bool uBase, bool uOverlay) {
-    //    if (!isActive()) return;
-    //    redrawBasel = uBase;
-    //    redrawOverlay = uOverlay;
-    //    //if (uBase) viewCache = buildBaseView();
-    //    //if (uOverlay) cv::imshow(handle, buildOverlay());
-    //    //else cv::imshow(handle, viewCache);
-    //}
-
-    ////descendant messaging
-    //virtual void onMouseMove()     { mouseMoved = false; }
-    //virtual void onLeftClick()     { lClick = false; }
-    //virtual void onRightClick()    { rClick = false; }
-    //virtual void onLeftDragDone()  { lDraggingDone = false; }
-    //virtual void onRightDragDone() { rDraggingDone = false; }
-
-//public:
-
-
-    //void invalidateView() {
-    //    redraw = true;
-    //}
-
-    //setters
-    //void setTitle(const std::string& wndTitle);
-    //void setTitleAddOn(const std::string& addon) const;
-    void setShowValueSpectrum(bool show);
-    void setSpectrumColorMap(int colormap, bool reverse = false);
-    void setSpectrumColorMap(const cv::Mat& colormap);
-    void setViewInColor(bool viewAsColor);
-    void setViewInColorAsOriginal();
-    void setKeepAspect(bool keep);
-    void setMaximumWindowSize(cv::Size size);
-
-    void associateRawData(const cv::Mat* rawData);
-    void clearRawDataAssociation() noexcept;
-    bool hasAssociatedRawData() const noexcept;
-    const cv::Mat* getAssociatedRawData() const noexcept;
-    void clearRightSelection();
-    // Uses the right-drag ROI when available; otherwise, uses the viewport.
-    // Returns false when no compatible raw-data ROI is available.
-    bool printRawSelectionStatistics(std::ostream& output) const;
-
-    cv::Mat getSpectrumColorMap() const;
-    cv::Rect getCurrentLeftSelectRect() const noexcept { return viewport; }
-    cv::Rect getCurrentRightSelectRect() const;
-    cv::Mat getViewImage() const;
-    cv::Mat getViewportImage() const;
-    bool isKeepAspect() const noexcept { return _aspectLocked; }
-    bool isShowingValueSpectrum() const noexcept { return _showSpectrum; }
-    bool isViewInColor() const noexcept { return _viewAsColor; }
-    bool hasViewportChanged();
-    bool hasViewOptionChanged();
-
-    bool undoLeft();
-    bool redoLeft();
-    bool undoRight();
-    bool redoRight();
-    int goModal(const cv::Mat& image = cv::Mat());
-    void startModeless(const cv::Mat& image = cv::Mat(), bool initialDraw = true);
-    int updateModeless(const cv::Mat& image = cv::Mat(), bool processKeyboard = true);
-    int endModeless();
-
-protected:
-    cv::Mat orig; //the image in its original form
-    cv::Rect viewport; //currently selected viewport
-    cv::Mat customColormap; //custom colormap spectrum for false-color
-
-    cv::Mat buildBaseView() const override;
-    cv::Mat buildOverlay() const override;
-    cv::Point convertWindowToImageCoordinates(const cv::Point& point) const override;
-    cv::Point convertImageToWindowCoordinates(const cv::Point& point) const override;
-
-    void onLeftDragDone() override;
-    void onRightDragDone() override;
-    void onLeftClick() override;
-    void onRightClick() override;
-    void resetBuffers();
-    void fitPlotToViewport();
-    cv::Rect clippedImageRectangle(const cv::Point& first, const cv::Point& second) const;
-    void drawPersistentRightSelection(cv::Mat& view) const;
+    cv::Mat classLabels; // CV_32SC1, empty when no class map
+    std::vector<std::string> classNames;
+    std::vector<cv::Scalar> classColors;
+    std::vector<bool> classHidden;
+    bool classMapVisible{ true };
+    double classOpacity{ 0.5 };
+    std::shared_ptr<Legend> classLegend;
 };
