@@ -273,7 +273,8 @@ namespace classification {
         // Fits a diagonal-covariance Gaussian mixture to the samples by EM, started from k-means. Written out rather than
         // using cv::ml::EM, which is two orders of magnitude slower here (seconds per fit on 10000 samples). False when the
         // fit fails (too few samples for the components).
-        bool fitMixture(const cv::Mat& samples, int classes, DiagonalMixture& model, double& logLikelihood) {
+        bool fitMixture(const cv::Mat& samples, int classes, DiagonalMixture& model, double& logLikelihood,
+            const Progress& progress) {
             constexpr double minimumVariance = 1e-3; // standardized units: no component may collapse onto one value
             const int n = samples.rows, featureCount = samples.cols;
             if (n < classes * 2 || classes < 1)
@@ -287,6 +288,8 @@ namespace classification {
                 cv::kmeans(samples, classes, start, cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 50, 1e-4),
                     2, cv::KMEANS_PP_CENTERS, centers);
             }
+            constexpr double startShare = 0.15; // of the progress, for the k-means start
+            progress.report(startShare);
             model.weight.assign(classes, 0.0);
             model.mean = cv::Mat::zeros(classes, featureCount, CV_64F);
             model.variance = cv::Mat::zeros(classes, featureCount, CV_64F);
@@ -296,6 +299,7 @@ namespace classification {
 
             std::vector<double> scores(classes);
             double previous = negativeInfinity;
+            double firstGain = 0.0;
             for (int iteration = 0; iteration < 300; ++iteration) {
                 // M step: weights, means and variances from the responsibilities.
                 for (int c = 0; c < classes; ++c) {
@@ -338,8 +342,17 @@ namespace classification {
                 }
                 if (!std::isfinite(logLikelihood))
                     return false;
-                if (logLikelihood - previous <= 1e-6 * std::abs(logLikelihood))
+                const double gain = logLikelihood - previous, tolerance = 1e-6 * std::abs(logLikelihood);
+                if (gain <= tolerance)
                     break;
+                // The gain shrinks roughly geometrically toward the tolerance, so its logarithm says how far along the fit is;
+                // the iteration limit covers fits that never get there.
+                if (std::isfinite(gain) && tolerance > 0.0) {
+                    firstGain = std::max(firstGain, gain);
+                    const double converged =
+                        firstGain > tolerance ? std::log(firstGain / gain) / std::log(firstGain / tolerance) : 0.0;
+                    progress.report(startShare + (1.0 - startShare) * std::max(converged, iteration / 300.0));
+                }
                 previous = logLikelihood;
             }
             return true;
@@ -469,7 +482,7 @@ namespace classification {
         return result;
     }
 
-    std::vector<ScanRow> scanHistogramMixture(const Histogram& histogram) {
+    std::vector<ScanRow> scanHistogramMixture(const Histogram& histogram, const Progress& progress) {
         std::vector<ScanRow> rows;
         const double total = totalCount(histogram);
         for (int k = 1; k <= maximumClasses; ++k) {
@@ -496,6 +509,7 @@ namespace classification {
                 }
             }
             rows.push_back(row);
+            progress.report(std::pow(static_cast<double>(k) / maximumClasses, 2.0)); // the cost of a fit grows with k
         }
         return rows;
     }
@@ -562,7 +576,7 @@ namespace classification {
     }
 
     std::vector<cv::Mat> computeFeatures(const cv::Mat& raw, const cv::Mat& display, const std::vector<Feature>& features,
-        const FeatureOptions& options) {
+        const FeatureOptions& options, const Progress& progress) {
         std::vector<cv::Mat> planes;
         if (raw.empty())
             return planes;
@@ -637,6 +651,7 @@ namespace classification {
                 break;
             }
             planes.push_back(plane);
+            progress.report(static_cast<double>(planes.size()) / features.size());
         }
         return planes;
     }
@@ -646,7 +661,7 @@ namespace classification {
     // =====================================================================================================================
 
     Clustering kMeans(const std::vector<cv::Mat>& planes, const cv::Rect& training, int classes, std::size_t intensityPlane,
-        double positionWeight, const std::vector<Feature>& features) {
+        double positionWeight, const std::vector<Feature>& features, const Progress& progress) {
         Clustering result;
         result.method = "k-means";
         Prepared prepared;
@@ -654,11 +669,26 @@ namespace classification {
             prepared.samples.rows < classes)
             return result;
 
+        progress.report(0.1);
+
+        // Best of three attempts, run one at a time so each can be reported. The generator carries on from one to the
+        // next, so the result is the one a single call with three attempts gives.
+        constexpr int attempts = 3;
         cv::setRNGSeed(randomSeed);
-        cv::Mat trainingLabels, centers;
-        const double compactness = cv::kmeans(prepared.samples, classes, trainingLabels,
-            cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 100, 1e-4),
-            3, cv::KMEANS_PP_CENTERS, centers);
+        cv::Mat centers;
+        double compactness = std::numeric_limits<double>::max();
+        for (int attempt = 0; attempt < attempts; ++attempt) {
+            cv::Mat attemptLabels, attemptCenters;
+            const double value =
+                cv::kmeans(prepared.samples, classes, attemptLabels,
+                    cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 100, 1e-4), 1,
+                    cv::KMEANS_PP_CENTERS, attemptCenters);
+            if (value < compactness) {
+                compactness = value;
+                centers = attemptCenters;
+            }
+            progress.report(0.1 + 0.5 * (attempt + 1) / attempts);
+        }
         const double totalSquares = cv::norm(prepared.samples, cv::NORM_L2SQR);
 
         // Every pixel to its nearest centre.
@@ -685,6 +715,7 @@ namespace classification {
                 }
                 labelRow[x] = bestClass;
             }
+            progress.report(0.6 + 0.4 * (y + 1) / size.height);
         }
         orderByIntensity(result.labels, planes[std::min(intensityPlane, planes.size() - 1)], classes, centers);
         result.valid = true;
@@ -698,15 +729,17 @@ namespace classification {
     }
 
     Clustering gaussianMixture(const std::vector<cv::Mat>& planes, const cv::Rect& training, int classes,
-        std::size_t intensityPlane, double positionWeight, const std::vector<Feature>& features) {
+        std::size_t intensityPlane, double positionWeight, const std::vector<Feature>& features,
+        const Progress& progress) {
         Clustering result;
         result.method = "Gaussian mixture";
         Prepared prepared;
         if (classes < 1 || classes > maximumClasses || !prepare(planes, training, positionWeight, features, prepared))
             return result;
+        progress.report(0.05);
         double logLikelihood = 0.0;
         DiagonalMixture model;
-        if (!fitMixture(prepared.samples, classes, model, logLikelihood))
+        if (!fitMixture(prepared.samples, classes, model, logLikelihood, progress.part(0.05, 0.6)))
             return result;
 
         // Every pixel to the component with the highest weighted density.
@@ -733,6 +766,7 @@ namespace classification {
                 }
                 labelRow[x] = bestClass;
             }
+            progress.report(0.6 + 0.4 * (y + 1) / size.height);
         }
         cv::Mat centers;
         model.mean.convertTo(centers, CV_32F);
@@ -748,7 +782,11 @@ namespace classification {
     }
 
     std::vector<ScanRow> scanGaussianMixture(const std::vector<cv::Mat>& planes, const cv::Rect& training,
-        double positionWeight, const std::vector<Feature>& features) {
+        double positionWeight, const std::vector<Feature>& features,
+        const Progress& progress) {
+        // Share of the scan spent before the fit with 'classes' classes: later fits have more to compute per iteration
+        // and need more iterations.
+        const auto before = [](int classes) { return std::pow((classes - 1.0) / maximumClasses, 3.0); };
         std::vector<ScanRow> rows;
         Prepared prepared;
         const bool ready = prepare(planes, training, positionWeight, features, prepared);
@@ -756,7 +794,8 @@ namespace classification {
             ScanRow row{ k, notANumber, notANumber };
             double logLikelihood = 0.0;
             DiagonalMixture model;
-            if (ready && fitMixture(prepared.samples, k, model, logLikelihood)) {
+            if (ready &&
+                fitMixture(prepared.samples, k, model, logLikelihood, progress.part(before(k), before(k + 1)))) {
                 row.logLikelihood = logLikelihood;
                 row.bic = mixtureBic(logLikelihood, k, static_cast<int>(planes.size()),
                     static_cast<std::size_t>(prepared.samples.rows));

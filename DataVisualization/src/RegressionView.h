@@ -35,6 +35,10 @@
 //   k      keep the fit as a manual stage (in stage mode: adopt stages so far) u / U  undo one / all kept stages
 //   G / g  cursor guides on / off (PlotView)
 // The caption, legend and status boxes hide with a right click and come back with the backtick (ViewManager).
+//
+// Slow fits show a progress indicator (ViewBase::runWithProgress), and Escape aborts them. After F or I the plot stays
+// as it was; F keeps the models it had finished, so pressing it again only does the rest. After m / n the model is
+// selected but has no curve, so the next m / n moves on past it; coming back to it, or F, tries it again.
 class RegressionView final : public PlotView {
 public:
     enum class DisplayMode {
@@ -116,6 +120,7 @@ private:
 
     // --- Session -------------------------------------------------------------------------------------------------
     const regression::Result& fitFor(std::size_t index); // model 'index' fitted to fitTarget (cached)
+    void forgetAbortedFits();                            // so they are tried again when next needed
     regression::Result displayedFit(std::size_t index);  // ... plus the kept stages, scored on the samples
     void retarget();                                     // after keeping / dropping stages: fit what they leave
     void dropStages(bool all);                           // u / U
@@ -133,6 +138,7 @@ private:
     // Fits of every model, computed when first shown and cached until the fit target changes. The polynomial fits are
     // instant, but the others search their nonlinear parameters and can take a moment on very long rows.
     std::array<std::optional<regression::Result>, regression::allModels.size()> fits;
+    std::array<bool, regression::allModels.size()> fitAborted{}; // the cached result only stands in for a stopped fit
     std::size_t fitIndex;                    // selected model, an index into regression::allModels (Linear at first)
     std::optional<std::size_t> bestFitIndex; // winner of the last F comparison, marked in the window title
     // Criterion for model selection (B toggles): F ranks by it, and the iterative fit selects and stops by it. AICc by
@@ -158,7 +164,7 @@ private:
     void setComponents(std::vector<Component> components);
     void updateLegend();
     std::size_t hiddenComponentCount() const noexcept;
-    static cv::Scalar componentColor(std::size_t index); // 16-colour palette, the n-th stage gets the n-th colour
+    static cv::Scalar componentColor(std::size_t index); // categoricalColor: the n-th stage gets the n-th colour
     Bounds residualBounds() const;
     Bounds componentBounds() const;
     // (x, observed - model) at every sample where the model on screen is finite; empty without a model.

@@ -126,9 +126,11 @@ constexpr int builtinColormapCount() noexcept {
     return cv::COLORMAP_DEEPGREEN + 1;
 }
 
-// A colour for category 'index' (BGR): sixteen hues, bright enough for dark backgrounds and distinct over images. The
-// first few (blue, orange, green, red) are the most distinct, since most uses need only a handful; the later ones fill
-// the gaps between them. Used for regression stages and classes alike, so the n-th of either gets the same colour.
+// A colour for category 'index' (BGR): 32 colours, light enough for dark backgrounds, one for each class up to
+// classification::maximumClasses. The first few (blue, orange, green, red) are the most distinct, since most uses need
+// only a handful; the later ones were picked by computer, each as far as possible from all before it. No two are closer
+// than 14 in CIEDE2000 colour difference. Used for regression stages and classes alike, so the n-th of either gets the
+// same colour.
 inline cv::Scalar categoricalColor(std::size_t index) {
     static const cv::Scalar palette[] = {
         { 255, 170, 70 },  // blue
@@ -142,11 +144,27 @@ inline cv::Scalar categoricalColor(std::size_t index) {
         { 120, 170, 200 }, // tan
         { 210, 210, 210 }, // light grey
         { 60, 255, 180 },  // lime
-        { 255, 90, 255 },  // magenta
         { 160, 160, 40 },  // teal
-        { 120, 140, 255 }, // salmon
         { 255, 220, 160 }, // pale blue
-        { 40, 200, 200 },  // olive
+        { 0, 120, 0 },     // dark green
+        { 120, 105, 105 }, // slate
+        { 30, 90, 135 },   // brown
+        { 120, 0, 195 },   // raspberry
+        { 255, 75, 30 },   // royal blue
+        { 0, 30, 195 },    // brick red
+        { 0, 150, 135 },   // olive
+        { 225, 255, 210 }, // mint
+        { 135, 135, 165 }, // dusty rose
+        { 165, 120, 0 },   // deep sky blue
+        { 255, 195, 210 }, // lavender
+        { 90, 120, 120 },  // khaki grey
+        { 180, 195, 255 }, // peach
+        { 225, 0, 180 },   // purple
+        { 75, 120, 195 },  // copper
+        { 150, 180, 150 }, // sage
+        { 195, 135, 120 }, // periwinkle
+        { 150, 105, 150 }, // mauve
+        { 90, 90, 135 },   // maroon
     };
     return palette[index % (sizeof(palette) / sizeof(palette[0]))];
 }

@@ -1,15 +1,22 @@
 #pragma once
 
+#include <chrono>
+#include <functional>
+#include <future>
 #include <iosfwd>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include <opencv2/highgui.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include "FloatingWindow.h"
+#include "Progress.h"
+#include "ProgressWindow.h"
 
 // The parts every view shares: one HighGUI window, its title, its mouse input, cached drawing, and a list of floating
 // windows (caption, status, legends, ...) drawn over the content.
@@ -34,6 +41,12 @@
 // Mouse: a left click on a floating window goes to it first (FloatingWindow::onClick) and reaches the view only if it
 // is not consumed; a right click on one hides it (if it is user-hideable) and never reaches the view. The backtick
 // key reveals them all again (ViewManager takes it for every view at once).
+//
+// Progress. Work that may take a while goes through runWithProgress(): an operation that takes, or is going to take,
+// longer than a second gets a progress indicator (ProgressWindow) over the middle of the view until it is done, and
+// Escape aborts it. The
+// indicator is not one of the floating windows above: it is drawn over the finished picture, and neither a right
+// click nor the backtick affects it.
 //
 // Keys. A ViewManager offers every key press to its views through handleKey(); a view returns true for the keys it
 // acts on. printKeyHelp() describes them.
@@ -123,6 +136,55 @@ public:
     // Undoes every user hide: overlays on, every right-click-hidden window back (the backtick key).
     void revealFloatingWindows();
 
+    // --- Progress indicator ---------------------------------------------------------------------------------------
+    // Runs 'work' (called as work(const Progress& progress)) and returns its result, keeping the windows alive
+    // meanwhile. If it takes longer than the progress delay, or its reports say it is going to, the indicator appears
+    // over this view with 'text' and the percentage, and goes away when the work is done (also if it throws; the
+    // exception is passed on).
+    //
+    // The work runs on another thread while this one shows it, so it must only compute: read what it needs, write
+    // only its own results, and leave every view alone until it has returned. Call this from the thread that runs the
+    // windows, not from inside another 'work'. Mouse clicks and keys arriving meanwhile are acted on afterwards.
+    //
+    // Escape, while the indicator is up, aborts: the work stops at its next report, OperationAborted is thrown to the
+    // caller (who should catch it, say so in the status window, and leave things as they were), and the indicator
+    // turns red and reads "ABORTED" for a second. An Escape in the second after an operation ended is ignored, so
+    // that one typed just too late does not quit the program.
+    template <typename Work>
+    std::invoke_result_t<Work&, const Progress&> runWithProgress(const std::string& text, Work&& work) {
+        ProgressState state;
+        auto result = std::async(std::launch::async, [&work, &state] { return work(Progress(state)); });
+        followProgress(text, state, [&result](std::chrono::milliseconds wait) {
+            return result.wait_for(wait) == std::future_status::ready;
+            });
+        if (state.isAbortRequested())
+            throw OperationAborted(); // even if the work got to its end first: the user was told it was aborted
+        return result.get();
+    }
+    void setProgressDelay(double seconds) noexcept { // how long an operation must take to get an indicator (1 s)
+        progressDelay = seconds;
+    }
+    // While this view is closed, its indicator appears over 'view' instead (if that is open). Non-owning.
+    void setProgressFallback(ViewBase* view) noexcept {
+        progressFallback = view;
+    }
+
+    // The indicator by hand, for work that is spread over program loops: it shows at once, follows setProgress(), and
+    // disappears at 100% or on dismissProgress(). It is drawn by update().
+    void showProgress(const std::string& text, double fraction = 0.0);
+    void setProgress(double fraction);
+    void dismissProgress();
+    void abortProgress(); // turns the indicator showing into the red "ABORTED" notice, which goes away after a second
+    bool isShowingProgress() const {
+        return progressWindow->isShown();
+    }
+    ProgressWindow& progressBox() noexcept { // for its look: colours, bar size
+        return *progressWindow;
+    }
+
+    // For ViewManager: puts 'key' (-1: none) behind the keys typed while an indicator was up, and returns the oldest.
+    static int nextKey(int key);
+
 protected:
     // --- Hooks for derived views ----------------------------------------------------------------------------------
     virtual bool canOpen() const;              // default: always
@@ -200,6 +262,9 @@ private:
     void fireMouseEvents();
     void updateView();
     cv::Mat composeView(std::vector<PlacedWindow>* layout) const;
+    cv::Mat withProgress(const cv::Mat& frame); // 'frame' with the indicator over it, when it is showing
+    void followProgress(const std::string& text, ProgressState& state,
+        const std::function<bool(std::chrono::milliseconds)>& isDone);
     const PlacedWindow* floatingWindowAt(const cv::Point& point) const; // topmost, as last drawn
     bool deliverClickToFloatingWindow(const cv::Point& point);
     bool hideFloatingWindowAt(const cv::Point& point);
@@ -210,6 +275,12 @@ private:
     bool _showOverlays{ true };
     std::shared_ptr<TextWindow> caption;
     std::shared_ptr<TextWindow> statusWindow;
+    std::shared_ptr<ProgressWindow> progressWindow; // not in floatingWindows, so nothing the user does hides it
+    cv::Rect progressArea;                          // where it was last drawn; empty while it is not showing
+    ViewBase* progressFallback{ nullptr };
+    double progressDelay{ 1.0 };
+    std::optional<std::chrono::steady_clock::time_point> progressNoticeEnd; // when the ABORTED notice goes away
+    bool _redrawProgress{ false }; // redraw the indicator over the cache on the next update
     std::vector<std::shared_ptr<FloatingWindow>> floatingWindows;
     std::vector<PlacedWindow> lastLayout; // as drawn into viewCache, for hit testing
 };

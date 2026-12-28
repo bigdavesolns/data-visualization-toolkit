@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <deque>
 #include <ostream>
 
 #include "helpers.h"
@@ -10,16 +11,32 @@
 namespace {
     // The status window wraps rather than reach across a wide view.
     constexpr int statusMaximumWidth = 460;
+
+    // Keys typed while followProgress() ran the message loop, oldest first.
+    std::deque<int> typedKeys;
+    // An Escape typed just after an operation ended was most likely meant to abort it, not to quit the program, so for a
+    // moment it is ignored.
+    constexpr std::chrono::milliseconds escapeGuard{ 1000 };
+    std::chrono::steady_clock::time_point escapeGuardEnd{};
+    constexpr std::chrono::milliseconds abortNoticeTime{ 1000 };
+    constexpr int escapeKey = 27;
+    void queueKey(int key) {
+        if (key != -1)
+            typedKeys.push_back(key);
+    }
 } // namespace
 
 ViewBase::ViewBase(const std::string& windowHandle)
     : _title(windowHandle), _handle(windowHandle),
     caption(std::make_shared<TextWindow>(FloatingWindow::Dock::TopRight)),
-    statusWindow(std::make_shared<TextWindow>(FloatingWindow::Dock::BottomRight)) {
+    statusWindow(std::make_shared<TextWindow>(FloatingWindow::Dock::BottomRight)),
+    progressWindow(std::make_shared<ProgressWindow>()) {
     statusWindow->setMaximumWidth(statusMaximumWidth);
     statusWindow->setTextColor(cv::Scalar(200, 225, 235)); // a warmer white than the caption, so the two read apart
     attachFloatingWindow(caption);
     attachFloatingWindow(statusWindow);
+    progressWindow->setVisible(false);
+    progressWindow->onChanged = [this] { _redrawProgress = true; };
 }
 
 ViewBase::~ViewBase() {
@@ -168,7 +185,9 @@ void ViewBase::update() {
     }
     poll();
     fireMouseEvents();
-    if (_redrawBase || _redrawOverlay)
+    if (progressNoticeEnd && std::chrono::steady_clock::now() >= *progressNoticeEnd)
+        dismissProgress();
+    if (_redrawBase || _redrawOverlay || _redrawProgress)
         updateView();
 }
 
@@ -183,11 +202,9 @@ void ViewBase::updateView() {
     _redrawBase = false;
     if (viewCache.empty())
         return;
-    if (_redrawOverlay || _lDragging || _rDragging)
-        cv::imshow(_handle, buildOverlay());
-    else
-        cv::imshow(_handle, viewCache);
-    _redrawOverlay = false;
+    const bool overlay = _redrawOverlay || _lDragging || _rDragging;
+    cv::imshow(_handle, withProgress(overlay ? buildOverlay() : viewCache));
+    _redrawOverlay = _redrawProgress = false;
 }
 
 // The base view with the floating windows on top. They go onto a copy, because buildBaseView() may hand back pixels
@@ -314,6 +331,137 @@ std::vector<ViewBase::PlacedWindow> ViewBase::layoutFloatingWindows(const cv::Si
 }
 
 // =====================================================================================================================
+// Progress indicator
+// =====================================================================================================================
+
+int ViewBase::nextKey(int key) {
+    if (key != escapeKey || std::chrono::steady_clock::now() >= escapeGuardEnd)
+        queueKey(key);
+    if (typedKeys.empty())
+        return -1;
+    const int oldest = typedKeys.front();
+    typedKeys.pop_front();
+    return oldest;
+}
+
+void ViewBase::showProgress(const std::string& text, double fraction) {
+    progressNoticeEnd.reset();
+    progressWindow->setAborted(false);
+    progressWindow->setLabel(text);
+    progressWindow->setFraction(fraction);
+    progressWindow->setVisible(fraction < 1.0);
+}
+void ViewBase::setProgress(double fraction) {
+    progressWindow->setFraction(fraction);
+    if (fraction >= 1.0)
+        dismissProgress();
+}
+void ViewBase::dismissProgress() {
+    progressNoticeEnd.reset();
+    progressWindow->setVisible(false);
+}
+void ViewBase::abortProgress() {
+    if (!isShowingProgress())
+        return;
+    progressWindow->setAborted(true);
+    progressNoticeEnd = std::chrono::steady_clock::now() + abortNoticeTime; // update() takes it down
+}
+
+// The indicator goes over the finished frame, never into viewCache: updating it then costs a copy rather than a
+// redraw of the content, and renderView() stays clean. The frame becomes 8-bit BGR, converted the way cv::imshow()
+// would show it, so the bar keeps its colour over a grey image. Without an indicator the frame is returned as it is.
+cv::Mat ViewBase::withProgress(const cv::Mat& frame) {
+    progressArea = {};
+    if (!progressWindow->isShown() || frame.empty())
+        return frame;
+    cv::Mat view;
+    const double scale = frame.depth() == CV_16U ? 1.0 / 257.0
+        : frame.depth() == CV_32F || frame.depth() == CV_64F ? 255.0
+        : 1.0;
+    frame.convertTo(view, CV_8U, scale); // a copy, whatever the depth
+    if (view.channels() == 1)
+        cv::cvtColor(view, view, cv::COLOR_GRAY2BGR);
+    else if (view.channels() == 4)
+        cv::cvtColor(view, view, cv::COLOR_BGRA2BGR);
+    const cv::Rect area = floatingArea(view.size()) & cv::Rect(0, 0, view.cols, view.rows);
+    const cv::Size size = progressWindow->measure(std::max(1, area.width - 2 * FloatingWindow::margin));
+    progressArea = cv::Rect(area.x + (area.width - size.width) / 2, area.y + (area.height - size.height) / 2,
+        size.width, size.height) &
+        area;
+    if (!progressArea.empty())
+        progressWindow->draw(view, progressArea);
+    return view;
+}
+
+// The showing side of runWithProgress: waits for the work, and once an indicator is due, keeps it up to date and the
+// message loop running (so the windows repaint and do not count as hung). 'isDone' waits up to the given time.
+//
+// Escape, in any of the program's windows, asks the work to stop. The notice shows at once, but this returns only when
+// the work has really stopped (at its next report), since it still uses the caller's data until then. The notice stays
+// up for the rest of its second while the program carries on; update() removes it.
+void ViewBase::followProgress(const std::string& text, ProgressState& state,
+    const std::function<bool(std::chrono::milliseconds)>& isDone) {
+    constexpr std::chrono::milliseconds pollInterval{ 20 };
+    constexpr int frameMs = 30;
+    const auto start = std::chrono::steady_clock::now();
+    ViewBase* shownOn = nullptr;
+    const auto takeDown = [&shownOn] {
+        if (shownOn == nullptr)
+            return;
+        shownOn->dismissProgress();
+        if (shownOn->isOpen()) { // repaint at once: whatever follows may keep this thread busy again
+            shownOn->updateView();
+            const int key = cv::waitKey(1);
+            if (key != escapeKey)
+                queueKey(key);
+        }
+        shownOn = nullptr;
+        };
+    bool due = false;
+    for (;;) {
+        ViewBase* host = isOpen() ? this
+            : progressFallback != nullptr && progressFallback->isOpen() ? progressFallback
+            : nullptr;
+        // Until an indicator is due (or with no window to show it) just wait; after that, waitKey() does the waiting.
+        if (isDone(due && host != nullptr ? std::chrono::milliseconds(0) : pollInterval))
+            break;
+        const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+        due = due || progressIsDue(elapsed.count(), state.getFraction(), progressDelay);
+        if (!due || host == nullptr)
+            continue;
+        if (shownOn != host)
+            takeDown();
+        if (!state.isAbortRequested()) {
+            if (state.isDismissed()) {
+                takeDown();
+            }
+            else {
+                host->showProgress(text, std::min(state.getFraction(), 0.99)); // 100% is for when it has returned
+                shownOn = host;
+            }
+        }
+        if (host->_redrawProgress || host->_redrawBase)
+            host->updateView();
+        const int key = cv::waitKey(frameMs);
+        if (key != escapeKey) {
+            queueKey(key);
+        }
+        else if (!state.isAbortRequested()) {
+            state.requestAbort();
+            typedKeys.clear(); // whatever was typed ahead goes with it
+            host->showProgress(text, std::min(state.getFraction(), 0.99)); // also if it had been dismissed
+            host->abortProgress();
+            host->updateView();
+            shownOn = host;
+        }
+    }
+    if (due)
+        escapeGuardEnd = std::chrono::steady_clock::now() + escapeGuard;
+    if (!state.isAbortRequested())
+        takeDown();
+}
+
+// =====================================================================================================================
 // Floating windows
 // =====================================================================================================================
 
@@ -416,13 +564,15 @@ void ViewBase::fireMouseEvents() {
     if (_rDoubleClick)
         onRightDoubleClick();
     if (_lDraggingDone) {
-        if (isClick(_lbtnLanding, _currPos) && deliverClickToFloatingWindow(_lbtnLanding))
-            _lDraggingDone = false; // consumed by a floating window
+        if (isClick(_lbtnLanding, _currPos) &&
+            (progressArea.contains(_lbtnLanding) || deliverClickToFloatingWindow(_lbtnLanding)))
+            _lDraggingDone = false; // consumed by a floating window (the progress indicator ignores clicks)
         else
             onLeftDragDone();
     }
     if (_rDraggingDone) {
-        if (isClick(_rbtnLanding, _currPos) && hideFloatingWindowAt(_rbtnLanding))
+        if (isClick(_rbtnLanding, _currPos) &&
+            (progressArea.contains(_rbtnLanding) || hideFloatingWindowAt(_rbtnLanding)))
             _rDraggingDone = false; // a right click on a floating window hides it
         else
             onRightDragDone();

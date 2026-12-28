@@ -62,7 +62,7 @@ int ViewManager::processEvents(int delayMs) {
     for (ViewBase* view : views)
         view->update();
     if (anyOpen()) {
-        lastKey = cv::waitKey(std::max(1, delayMs));
+        lastKey = ViewBase::nextKey(cv::waitKey(std::max(1, delayMs))); // first any keys typed during an operation
     }
     else {
         // Without a window HighGUI returns at once; sleep so a loop over this does not spin.

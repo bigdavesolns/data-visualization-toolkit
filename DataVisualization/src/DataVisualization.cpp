@@ -12,6 +12,7 @@
 #include <array>
 #include <cctype>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -22,6 +23,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include "ClassificationSession.h"
+#include "ConsoleProgress.h"
 #include "HistoView.h"
 #include "ImageView.h"
 #include "RegressionView.h"
@@ -31,14 +33,23 @@
 namespace {
 
     // A CSV file as a matrix of floats. Rows that do not start with a number (headers, comments, blank lines) are skipped.
-    // Short rows are padded with zeros to the widest row; a cell that does not parse as a number reads as 0.
-    cv::Mat readCsvMatrix(std::istream& input) {
+    // Short rows are padded with zeros to the widest row; a cell that does not parse as a number reads as 0. 'inputBytes'
+    // is the size of the input, for the progress reports (0: unknown, no reports).
+    cv::Mat readCsvMatrix(std::istream& input, std::uintmax_t inputBytes = 0, const Progress& progress = {}) {
         std::vector<std::vector<float>> rows;
         std::size_t columns = 0;
+        double bytesRead = 0.0;
+        std::size_t cellCount = 0;
+        const auto report = [&] {
+            if (inputBytes > 0)
+                progress.report(bytesRead / static_cast<double>(inputBytes));
+            };
         for (std::string line; std::getline(input, line);) {
             const unsigned char first = line.empty() ? '\0' : static_cast<unsigned char>(line.front());
-            if (!std::isdigit(first) && first != '-' && first != '+' && first != '.')
+            if (!std::isdigit(first) && first != '-' && first != '+' && first != '.') {
+                bytesRead += line.size() + 1.0;
                 continue;
+            }
             std::vector<float> values;
             std::istringstream cells(line);
             for (std::string cell; std::getline(cells, cell, ',');) {
@@ -48,6 +59,9 @@ namespace {
                 catch (const std::exception&) {
                     values.push_back(0.0f);
                 }
+                bytesRead += cell.size() + 1.0;
+                if (++cellCount % 4096 == 0)
+                    report();
             }
             columns = std::max(columns, values.size());
             rows.push_back(std::move(values));
@@ -103,7 +117,7 @@ namespace {
         views.printKeyHelp(out);
         classes.printKeyHelp(out);
         out << "With the histogram open, the data/model plot shows that histogram instead of the first CSV row\n";
-        out << "? - This help;  Escape - Quit\n";
+        out << "? - This help;  Escape - Quit; while a progress indicator is up: abort that operation instead\n";
         out << "Status text (progress, automatic reports, acknowledgements) appears in each window's status box (bottom "
             "right); on the console it is "
             << (isVerbose() ? "on" : "off: start with -v to see it there too") << "\n";
@@ -111,8 +125,9 @@ namespace {
 
     // Explores the matrix in three views: the data as an image (always open), its histogram (H), and a regression plot
     // (M) of the first CSV row - or, while the histogram is open, of the histogram itself. A classification session
-    // labels the image's pixels by intensity or by local features and shows the classes over it.
-    void explore(const cv::Mat& data) {
+    // labels the image's pixels by intensity or by local features and shows the classes over it. 'mainTitle' is the image
+    // window's title.
+    void explore(const cv::Mat& data, std::string mainTitle) {
         cv::Mat display; // the data scaled to 8 bits for display; the image view reports raw values from 'data'
         cv::normalize(data, display, 0.0, 255.0, cv::NORM_MINMAX, CV_8UC1);
 
@@ -122,11 +137,12 @@ namespace {
         auto& histogram = views.emplace<HistoView>("histoview");
         auto& regression = views.emplace<RegressionView>("regressionview");
 
-        image.setTitle("Data");
+        image.setTitle(mainTitle);
         image.setImage(display);
         image.setSpectrumColorMap(cv::COLORMAP_JET);
         image.associateRawData(&data);
         histogram.setSource(&image);
+        regression.setProgressFallback(&image); // F and I also work with the plot closed
 
         // Classification of the image (class map, legend and caption on the image view; bands in the histogram view).
         ClassificationSession classes(image);
@@ -215,11 +231,22 @@ int main(int argc, char** argv) {
         std::cerr << "Cannot open " << path << "\n";
         return 1;
     }
-    const cv::Mat data = readCsvMatrix(file);
+    size_t filenameOffset = path.find_last_of("\\/");
+    const std::string filename = path.substr(filenameOffset == std::string::npos ? 0 : filenameOffset + 1);
+    std::error_code sizeError;
+    const std::uintmax_t fileBytes = std::filesystem::file_size(path, sizeError);
+    cv::Mat data;
+    {
+        // On the console, since no view is open yet; everything later shows its progress in a view.
+        ConsoleProgress loading("Loading " + filename);
+        data = readCsvMatrix(file, sizeError ? 0 : fileBytes, loading.progress());
+        if (!data.empty())
+            loading.finish("Loading successful");
+    }
     if (data.empty()) {
         std::cerr << "No numeric rows in " << path << "\n";
         return 1;
     }
-    explore(data);
+    explore(data, filename);
     return 0;
 }

@@ -8,7 +8,7 @@
 // 1. Intensity classes, from the 256-bin histogram of an 8-bit display image. Each method returns a BinClasses table
 //    (display intensity -> class), which applyBinClasses() turns into a label image.
 //      otsu()              multi-level Otsu: the thresholds that maximize the between-class variance, found exactly by
-//                          dynamic programming (any class count 2..8, not only 2).
+//                          dynamic programming (any class count 2..maximumClasses, not only 2).
 //      histogramMixture()  a Gaussian mixture fitted to the histogram by EM, started from the Otsu classes; each bin
 //                          goes to the component most likely to have produced it. Unlike Otsu, classes may differ in
 //                          width and share, and the fit has a likelihood, so BIC can choose the class count
@@ -30,6 +30,9 @@
 //
 // statistics() summarizes the raw data of each class with Welford accumulators (count, mean, standard deviation)
 // plus minimum and maximum.
+//
+// The functions that can take long on large images or many classes report how far along they are to an optional
+// Progress (see Progress.h).
 
 #include <array>
 #include <cstddef>
@@ -38,6 +41,7 @@
 
 #include <opencv2/core.hpp>
 
+#include "Progress.h"
 #include "Welford.h"
 
 namespace classification {
@@ -45,7 +49,7 @@ namespace classification {
     using Histogram = std::array<std::size_t, 256>;
     using BinClasses = std::array<int, 256>; // class of each 8-bit intensity, -1 = none
 
-    constexpr int maximumClasses = 8;
+    constexpr int maximumClasses = 32;
 
     // ---------------------------------------------------------------------------------------------------------------------
     // Intensity classes
@@ -74,7 +78,8 @@ namespace classification {
         std::string method;                       // "Otsu", "Histogram mixture", "Peaks"
     };
 
-    // Multi-level Otsu with 'classes' classes (2..8). Invalid when the histogram has fewer occupied bins than classes.
+    // Multi-level Otsu with 'classes' classes (2..maximumClasses). Invalid when the histogram has fewer occupied bins than
+    // classes.
     IntensityClasses otsu(const Histogram& histogram, int classes);
 
     // Gaussian mixture with 'classes' components fitted to the histogram by EM (started from otsu()).
@@ -125,7 +130,7 @@ namespace classification {
     // One CV_32FC1 plane per feature, the size of 'raw'. 'raw' is the data (any depth, one channel); 'display' its 8-bit
     // version, used for the DIT. Planes are not yet standardized (clustering does that on its training pixels).
     std::vector<cv::Mat> computeFeatures(const cv::Mat& raw, const cv::Mat& display, const std::vector<Feature>& features,
-        const FeatureOptions& options = {});
+        const FeatureOptions& options = {}, const Progress& progress = {});
 
     struct Clustering {
         bool valid{ false };
@@ -145,10 +150,10 @@ namespace classification {
     // the plane used to order the classes (normally the Intensity feature, 0 when absent).
     Clustering kMeans(const std::vector<cv::Mat>& planes, const cv::Rect& training, int classes,
         std::size_t intensityPlane = 0, double positionWeight = 1.0,
-        const std::vector<Feature>& features = {});
+        const std::vector<Feature>& features = {}, const Progress& progress = {});
     Clustering gaussianMixture(const std::vector<cv::Mat>& planes, const cv::Rect& training, int classes,
         std::size_t intensityPlane = 0, double positionWeight = 1.0,
-        const std::vector<Feature>& features = {});
+        const std::vector<Feature>& features = {}, const Progress& progress = {});
 
     // BIC for 1..maximumClasses components (NaN where the fit failed); lower is better.
     struct ScanRow {
@@ -156,9 +161,10 @@ namespace classification {
         double logLikelihood{};
         double bic{};
     };
-    std::vector<ScanRow> scanHistogramMixture(const Histogram& histogram);
+    std::vector<ScanRow> scanHistogramMixture(const Histogram& histogram, const Progress& progress = {});
     std::vector<ScanRow> scanGaussianMixture(const std::vector<cv::Mat>& planes, const cv::Rect& training,
-        double positionWeight = 1.0, const std::vector<Feature>& features = {});
+        double positionWeight = 1.0, const std::vector<Feature>& features = {},
+        const Progress& progress = {});
     int bestByBic(const std::vector<ScanRow>& rows); // classes of the lowest finite BIC, 0 when none
 
     // ---------------------------------------------------------------------------------------------------------------------

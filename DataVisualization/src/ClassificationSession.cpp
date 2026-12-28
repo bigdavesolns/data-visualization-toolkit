@@ -166,7 +166,8 @@ void ClassificationSession::printKeyHelp(std::ostream& out) const {
         "the right selection; press again after zooming)\n";
     out << "  J - Next feature set (now " << featureSets()[featureSetIndex].name << "); W - local window size (now "
         << options.window << ")\n";
-    out << "  + / - - Class count (now " << classCount << ", 2-8); L - choose the class count by BIC\n";
+    out << "  + / - - Class count (now " << classCount << ", 2-" << classification::maximumClasses
+        << "); L - choose the class count by BIC\n";
     out << "  X - Print per-class statistics; Q - Clear the class map\n";
 }
 
@@ -208,33 +209,54 @@ void ClassificationSession::run(Method requested, bool announce) {
     }
     cv::minMaxLoc(rawData().channels() == 1 ? rawData() : rawData().reshape(1), &rawMinimum, &rawMaximum);
     seenViewport = image.getViewportVersion();
-    const bool done =
-        isIntensityMethod(requested) ? runIntensity(requested, announce) : runClustering(requested, announce);
-    if (done)
-        method = requested;
+    try {
+        const bool done =
+            isIntensityMethod(requested) ? runIntensity(requested, announce) : runClustering(requested, announce);
+        if (done)
+            method = requested;
+    }
+    catch (const OperationAborted&) {
+        image.showStatus(std::string(name(requested)) + " aborted" +
+            (labels.empty() ? "" : ": the class map shown is still the previous one"),
+            ViewBase::StatusKind::Answer, console);
+    }
 }
 
 bool ClassificationSession::runIntensity(Method requested, bool announce) {
-    const cv::Mat display = toGray8(image.getImage());
-    const cv::Mat viewport = toGray8(image.getViewportImage());
-    const classification::Histogram counts = classification::histogramOf(viewport);
-    classification::IntensityClasses classes;
-    if (requested == Method::Otsu) {
-        classes = classification::otsu(counts, classCount);
-    }
-    else if (requested == Method::HistogramMixture) {
-        classes = classification::histogramMixture(counts, classCount);
-    }
-    else {
-        const std::vector<classification::Peak> peaks = peakSource ? peakSource() : std::vector<classification::Peak>{};
+    std::vector<classification::Peak> peaks;
+    if (requested == Method::Peaks) {
+        if (peakSource)
+            peaks = peakSource();
         if (peaks.empty()) {
             image.showStatus("Peaks: no fitted peaks. Open the histogram (H) and the plot (M), fit the histogram with I "
                 "(or keep stages with k) so it has Gaussian or Lorentzian components, then press P",
                 ViewBase::StatusKind::Answer, console);
             return false;
         }
-        classes = classification::fromPeaks(peaks, counts);
     }
+    cv::Mat viewport, result;
+    classification::IntensityClasses classes;
+    std::vector<std::size_t> pixelCounts;
+    const std::string label =
+        name(requested) + (requested == Method::Peaks ? std::string() : ": " + std::to_string(classCount) + " classes");
+    image.runWithProgress(label, [&](const Progress& progress) {
+        const cv::Mat display = toGray8(image.getImage());
+        viewport = toGray8(image.getViewportImage());
+        const classification::Histogram counts = classification::histogramOf(viewport);
+        progress.report(0.3);
+        if (requested == Method::Otsu)
+            classes = classification::otsu(counts, classCount);
+        else if (requested == Method::HistogramMixture)
+            classes = classification::histogramMixture(counts, classCount);
+        else
+            classes = classification::fromPeaks(peaks, counts);
+        progress.report(0.5);
+        if (!classes.valid)
+            return;
+        result = classification::applyBinClasses(display, classes.binClass);
+        progress.report(0.8);
+        pixelCounts = classification::classCounts(result, classes.classCount);
+        });
     if (!classes.valid) {
         image.showStatus(std::string(name(requested)) +
             ": no classification (the viewport has fewer distinct intensities than " +
@@ -243,8 +265,6 @@ bool ClassificationSession::runIntensity(Method requested, bool announce) {
         return false;
     }
 
-    const cv::Mat result = classification::applyBinClasses(display, classes.binClass);
-    const std::vector<std::size_t> pixelCounts = classification::classCounts(result, classes.classCount);
     std::vector<std::string> names;
     for (int c = 0; c < classes.classCount; ++c) {
         std::ostringstream label;
@@ -322,12 +342,12 @@ bool ClassificationSession::runIntensity(Method requested, bool announce) {
     return true;
 }
 
-const std::vector<cv::Mat>& ClassificationSession::featurePlanes() {
+const std::vector<cv::Mat>& ClassificationSession::featurePlanes(const Progress& progress) {
     const cv::Mat& raw = rawData();
     if (planesSet != featureSetIndex || planesWindow != options.window || planesSource != raw.data || planes.empty() ||
         planes.front().size() != raw.size()) {
         planes = classification::computeFeatures(raw, toGray8(image.getImage()),
-            featureSets()[featureSetIndex].features, options);
+            featureSets()[featureSetIndex].features, options, progress);
         planesSet = featureSetIndex;
         planesWindow = options.window;
         planesSource = raw.data;
@@ -341,11 +361,20 @@ bool ClassificationSession::runClustering(Method requested, bool announce) {
     status(console) << name(requested) << ": " << classCount << " classes on " << set.name << " (window "
         << options.window << "), trained on " << region << "...\n"
         << std::flush;
-    const std::vector<cv::Mat>& features = featurePlanes();
-    const classification::Clustering clustering =
-        requested == Method::KMeans
-        ? classification::kMeans(features, region, classCount, 0, options.positionWeight, set.features)
-        : classification::gaussianMixture(features, region, classCount, 0, options.positionWeight, set.features);
+    classification::Clustering clustering;
+    std::vector<classification::ClassStatistics> stats;
+    image.runWithProgress(
+        std::string(name(requested)) + ": " + std::to_string(classCount) + " classes", [&](const Progress& progress) {
+            const std::vector<cv::Mat>& features = featurePlanes(progress.part(0.0, 0.15));
+            const Progress fitting = progress.part(0.15, 0.95);
+            clustering = requested == Method::KMeans
+                ? classification::kMeans(features, region, classCount, 0, options.positionWeight,
+                    set.features, fitting)
+                : classification::gaussianMixture(features, region, classCount, 0, options.positionWeight,
+                    set.features, fitting);
+            if (clustering.valid)
+                stats = classification::statistics(clustering.labels, rawData(), clustering.classCount);
+        });
     if (!clustering.valid) {
         image.showStatus(std::string(name(requested)) + ": clustering failed (too few pixels in " + toString(region) +
             " for " + std::to_string(classCount) + " classes?)",
@@ -353,8 +382,6 @@ bool ClassificationSession::runClustering(Method requested, bool announce) {
         return false;
     }
 
-    const std::vector<classification::ClassStatistics> stats =
-        classification::statistics(clustering.labels, rawData(), clustering.classCount);
     std::vector<std::string> names;
     for (int c = 0; c < clustering.classCount; ++c) {
         std::ostringstream label;
@@ -426,19 +453,42 @@ void ClassificationSession::publish(const cv::Mat& result, int classes, const st
     image.setCaption(caption);
 }
 
-void ClassificationSession::chooseClassCountByBic() {
+std::vector<classification::ScanRow> ClassificationSession::scanClassCounts() {
     std::vector<classification::ScanRow> rows;
     const bool clustering = method == Method::KMeans || method == Method::GaussianMixture;
     if (clustering) {
         status(console) << "BIC scan: Gaussian mixtures on " << featureSets()[featureSetIndex].name << ", 1-"
             << classification::maximumClasses << " classes...\n"
             << std::flush;
-        rows = classification::scanGaussianMixture(featurePlanes(), trainingRegion(), options.positionWeight,
-            featureSets()[featureSetIndex].features);
+        const cv::Rect region = trainingRegion();
+        rows = image.runWithProgress("BIC scan: 1-" + std::to_string(classification::maximumClasses) + " classes",
+            [&](const Progress& progress) {
+                const std::vector<cv::Mat>& features = featurePlanes(progress.part(0.0, 0.05));
+                return classification::scanGaussianMixture(
+                    features, region, options.positionWeight,
+                    featureSets()[featureSetIndex].features, progress.part(0.05, 1.0));
+            });
     }
     else {
         status(console) << "BIC scan: Gaussian mixtures on the viewport histogram\n";
-        rows = classification::scanHistogramMixture(classification::histogramOf(toGray8(image.getViewportImage())));
+        rows = image.runWithProgress("BIC scan: 1-" + std::to_string(classification::maximumClasses) + " classes",
+            [&](const Progress& progress) {
+                return classification::scanHistogramMixture(
+                    classification::histogramOf(toGray8(image.getViewportImage())), progress);
+            });
+    }
+    return rows;
+}
+
+void ClassificationSession::chooseClassCountByBic() {
+    std::vector<classification::ScanRow> rows;
+    try {
+        rows = scanClassCounts();
+    }
+    catch (const OperationAborted&) {
+        image.showStatus("BIC scan aborted: still " + std::to_string(classCount) + " classes",
+            ViewBase::StatusKind::Answer, console);
+        return;
     }
     const int best = classification::bestByBic(rows);
     double lowest = 0.0;

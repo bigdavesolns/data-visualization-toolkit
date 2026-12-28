@@ -25,8 +25,12 @@
 //   K  k-means                   E  Gaussian mixture (EM)
 //   J  next feature set          W  next window size for the local features
 //
-// Both: + / - class count (2..8) and re-run;  L  choose the class count by BIC (mixtures; k-means uses the mixture's
-// choice);  X  print per-class statistics;  Q  clear the class map.
+// Both: + / - class count (2..classification::maximumClasses) and re-run;  L  choose the class count by BIC (mixtures;
+// k-means uses the mixture's choice);  X  print per-class statistics;  Q  clear the class map.
+//
+// Every run and the BIC scan go through the image view's runWithProgress(), so a slow one shows a progress indicator
+// over the image, and Escape aborts it. The class map then stays as it was; a setting changed by the key (class count,
+// feature set, window size) stays changed, for the next run.
 //
 // Output. The image view's status window shows each run's one-line summary, the acknowledgement of a setting (+ / -,
 // J, W), why a key could not act, and the re-runs that follow the zoom (see ViewBase::showStatus; the console gets a
@@ -56,7 +60,7 @@ public:
     void poll(); // once per program loop: follows the zoom for Otsu and the histogram mixture
 
     void run(Method method, bool announce = true);
-    void setClassCount(int count); // 2..8; re-runs the current method
+    void setClassCount(int count); // 2..classification::maximumClasses; re-runs the current method
     int getClassCount() const noexcept {
         return classCount;
     }
@@ -81,8 +85,9 @@ private:
     const cv::Mat& rawData() const;    // the associated raw data, or the image itself
     cv::Rect trainingRegion() const;   // viewport, narrowed to the right selection when there is one
     double rawAtBin(double bin) const; // display intensity -> raw value (the display is the raw range scaled to 8 bits)
-    const std::vector<cv::Mat>& featurePlanes(); // cached per feature set and window size
-    bool runIntensity(Method method, bool announce);
+    const std::vector<cv::Mat>& featurePlanes(const Progress& progress = {}); // cached per feature set and window size
+    std::vector<classification::ScanRow> scanClassCounts(); // the BIC scan of L; throws OperationAborted
+    bool runIntensity(Method method, bool announce);        // these two as well
     bool runClustering(Method method, bool announce);
     void publish(const cv::Mat& labels, int classes, const std::vector<std::string>& names, const std::string& caption);
     void showClusterHistograms(const cv::Mat& labels, int classes);

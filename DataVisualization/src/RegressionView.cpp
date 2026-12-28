@@ -30,6 +30,27 @@ namespace {
                 Line(fit.equation) };
     }
 
+    // Rough relative time to fit a model to a long row, so the progress of a comparison moves evenly.
+    double fitCost(regression::Model model) noexcept {
+        switch (model) {
+        case regression::Model::Sinusoidal:
+        case regression::Model::DampedSinusoidal:
+            return 5.0;
+        case regression::Model::GaussianLinear:
+            return 3.0;
+        case regression::Model::Gaussian:
+        case regression::Model::Logistic:
+            return 2.0;
+        case regression::Model::Lorentzian:
+            return 1.0;
+        case regression::Model::Exponential:
+        case regression::Model::PowerLaw:
+            return 0.25;
+        default:
+            return 0.01; // solved directly
+        }
+    }
+
     // Side-by-side comparison of every model (F key), ranked by 'criterion' (AICc or BIC, the B key), followed by the
     // verdict on the last line. Both criteria are always shown; the delta column and the verdict use the selected one.
     // Returns the comparison so the caller can act on the verdict (the view switches to the best model).
@@ -319,6 +340,7 @@ void RegressionView::showPrevious() {
 }
 // Cycles through every model, wrapping around at either end.
 void RegressionView::stepModel(bool forward) {
+    forgetAbortedFits();
     const std::size_t modelCount = regression::allModels.size();
     fitIndex = (fitIndex + (forward ? 1 : modelCount - 1)) % modelCount;
     showFit(true);
@@ -337,6 +359,42 @@ void RegressionView::stepStage(bool forward) {
 // viewed. With kept manual stages, each candidate is fitted to their residuals and the table compares the totals
 // (kept + candidate) on the samples, so the criterion charges for every parameter in the model.
 void RegressionView::compareModels() {
+    forgetAbortedFits();
+    std::vector<std::size_t> missing;
+    double totalCost = 0.0;
+    for (std::size_t i = 0; i < fits.size(); ++i)
+        if (!fits[i]) {
+            missing.push_back(i);
+            totalCost += fitCost(regression::allModels[i]);
+        }
+    if (!missing.empty()) {
+        std::vector<regression::Result> computed; // outside the work, so an abort leaves the ones already done
+        bool aborted = false;
+        try {
+            runWithProgress("Comparing " + std::to_string(fits.size()) + " regression models",
+                [&](const Progress& progress) {
+                    double done = 0.0;
+                    for (std::size_t i : missing) {
+                        const double next = done + fitCost(regression::allModels[i]) / totalCost;
+                        computed.push_back(regression::fit(fitTarget, regression::allModels[i],
+                            progress.part(done, next)));
+                        progress.report(next);
+                        done = next;
+                    }
+                });
+        }
+        catch (const OperationAborted&) {
+            aborted = true;
+        }
+        for (std::size_t k = 0; k < computed.size(); ++k)
+            fits[missing[k]] = computed[k];
+        if (aborted) {
+            showStatus("Comparison aborted after " + std::to_string(computed.size()) + " of " +
+                std::to_string(missing.size()) + " fits; F does the rest",
+                StatusKind::Answer, console);
+            return;
+        }
+    }
     if (!manualStages.empty())
         console << "Next stage after kept: " << manualStages.back().combined.equation << "\n";
     std::vector<regression::Result> allFits;
@@ -368,7 +426,17 @@ void RegressionView::toggleStageMode() {
             << std::flush;
         regression::IterationOptions options;
         options.criterion = criterion;
-        iteration = regression::fitIteratively(samples, options);
+        try {
+            iteration = runWithProgress(std::string("Iterative fit by ") + regression::name(criterion),
+                [&](const Progress& progress) {
+                    options.progress = progress;
+                    return regression::fitIteratively(samples, options);
+                });
+        }
+        catch (const OperationAborted&) {
+            showStatus("Iterative fit aborted; m/n still cycle models", StatusKind::Answer, console);
+            return;
+        }
     }
     printIteration(console, *iteration, samples.size(), source);
     if (iteration->stages.empty())
@@ -469,9 +537,36 @@ void RegressionView::cycleDisplayMode() {
 // =====================================================================================================================
 
 const regression::Result& RegressionView::fitFor(std::size_t index) {
-    if (!fits[index])
-        fits[index] = regression::fit(fitTarget, regression::allModels[index]);
+    if (!fits[index]) {
+        const regression::Model model = regression::allModels[index];
+        fitAborted[index] = false;
+        try {
+            fits[index] =
+                runWithProgress(std::string("Fitting ") + regression::name(model), [&](const Progress& progress) {
+                return regression::fit(fitTarget, model, progress);
+                    });
+        }
+        catch (const OperationAborted&) {
+            // An invalid result in its place: there is no curve to show, and asking again (drawing the plot does,
+            // several times) must not start the fit over.
+            regression::Result none;
+            none.model = model;
+            fits[index] = none;
+            fitAborted[index] = true;
+            showStatus(std::string("Fitting ") + regression::name(model) +
+                " aborted, so it has no curve. m/n move on; coming back to it, or F, tries again",
+                StatusKind::Answer, console);
+        }
+    }
     return *fits[index];
+}
+
+void RegressionView::forgetAbortedFits() {
+    for (std::size_t i = 0; i < fits.size(); ++i)
+        if (fitAborted[i]) {
+            fits[i].reset();
+            fitAborted[i] = false;
+        }
 }
 
 // What the plot and the console show for model 'index': the plain fit, or with kept stages, the kept components
@@ -556,7 +651,7 @@ void RegressionView::showFit(bool announce) {
     if (fit.valid)
         title << " fit, R^2=" << std::fixed << std::setprecision(4) << fit.rSquared;
     else
-        title << " fit unavailable";
+        title << (fitAborted[fitIndex] ? " fit aborted" : " fit unavailable");
     if (bestFitIndex && *bestFitIndex == fitIndex)
         title << " (best by " << regression::name(criterion) << ")";
     title << viewSuffix();
@@ -566,7 +661,7 @@ void RegressionView::showFit(bool announce) {
     const regression::Result& candidate = fitFor(fitIndex);
     setStageCurves(manualStages.empty() ? std::vector<regression::Result>{} : manualStages.back().components,
         & candidate);
-    if (announce)
+    if (announce && !fitAborted[fitIndex]) // an aborted fit has announced itself (see fitFor)
         showStatus(fitSummary(fit, plots[modelPlot].style.color), StatusKind::Automatic, console);
 }
 
