@@ -149,18 +149,37 @@
     </Manifest>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="Classification.cpp" />
+    <ClCompile Include="ClassificationSession.cpp" />
+    <ClCompile Include="ConsoleProgress.cpp" />
     <ClCompile Include="DataVisualization.cpp" />
+    <ClCompile Include="DifferentialImageTransform.cpp" />
+    <ClCompile Include="FloatingWindow.cpp" />
     <ClCompile Include="HistoView.cpp" />
     <ClCompile Include="ImageView.cpp" />
     <ClCompile Include="PlotView.cpp" />
+    <ClCompile Include="ProgressWindow.cpp" />
+    <ClCompile Include="Regression.cpp" />
+    <ClCompile Include="RegressionView.cpp" />
     <ClCompile Include="ViewBase.cpp" />
+    <ClCompile Include="ViewManager.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="Classification.h" />
+    <ClInclude Include="ClassificationSession.h" />
+    <ClInclude Include="ConsoleProgress.h" />
+    <ClInclude Include="DifferentialImageTransform.h" />
+    <ClInclude Include="FloatingWindow.h" />
     <ClInclude Include="helpers.h" />
     <ClInclude Include="HistoView.h" />
     <ClInclude Include="ImageView.h" />
     <ClInclude Include="PlotView.h" />
+    <ClInclude Include="Progress.h" />
+    <ClInclude Include="ProgressWindow.h" />
+    <ClInclude Include="Regression.h" />
+    <ClInclude Include="RegressionView.h" />
     <ClInclude Include="ViewBase.h" />
+    <ClInclude Include="ViewManager.h" />
     <ClInclude Include="Welford.h" />
   </ItemGroup>
   <ItemGroup>
