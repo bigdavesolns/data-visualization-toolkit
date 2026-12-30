@@ -311,10 +311,11 @@ bool ClassificationSession::runIntensity(Method requested, bool announce) {
     if (requested == Method::HistogramMixture)
         summary << ", log-likelihood " << formatFixed(classes.logLikelihood, 1) << ", BIC "
         << formatFixed(classes.bic, 1);
-    image.showStatus(summary.str(), ViewBase::StatusKind::Answer, console);
-    // The details behind the summary line are status text: thresholds, peaks or components, and the statistics table
-    // (X prints that on demand).
-    std::ostream& detail = status(console);
+    image.showStatus(summary.str(), ViewBase::StatusKind::Answer, nullStream()); // the entry below has it too
+    // The details behind the summary line: thresholds, peaks or components, and the statistics table. A journal entry
+    // that does not open the journal by itself (X shows the table on demand).
+    JournalText detail;
+    detail << summary.str() << "\n";
     if (requested != Method::HistogramMixture) {
         if (requested == Method::Peaks)
             for (int c = 0; c < classes.classCount; ++c)
@@ -337,8 +338,9 @@ bool ClassificationSession::runIntensity(Method requested, bool announce) {
             << ", mean " << formatSignificant(rawAtBin(classes.components[c].mean), 6) << ", sigma "
             << formatSignificant(rawAtBin(classes.components[c].sigma) - rawAtBin(0), 4) << " (raw units)\n";
     }
-    if (isVerbose())
-        printStatistics();
+    writeStatistics(detail);
+    image.report(std::string(name(requested)) + ": " + std::to_string(classes.classCount) + " classes",
+        detail.takeLines(), { false, false });
     return true;
 }
 
@@ -407,10 +409,15 @@ bool ClassificationSession::runClustering(Method requested, bool announce) {
     else
         summary << "log-likelihood " << formatFixed(clustering.logLikelihood, 1) << ", BIC "
         << formatFixed(clustering.bic, 1);
-    image.showStatus(summary.str(), ViewBase::StatusKind::Answer, console);
-    if (announce && isVerbose()) { // details behind the summary line (X prints the statistics on demand)
-        printClusterCenters(clustering);
-        printStatistics();
+    image.showStatus(summary.str(), ViewBase::StatusKind::Answer, nullStream()); // the entry below has it too
+    if (announce) { // the details, for the journal, without opening it
+        JournalText detail;
+        detail << summary.str() << "\n"
+            << "  features: " << set.name << " (window " << options.window << "), trained on " << region << "\n";
+        printClusterCenters(detail, clustering);
+        writeStatistics(detail);
+        image.report(std::string(name(requested)) + ": " + std::to_string(clustering.classCount) + " classes",
+            detail.takeLines(), { false, false });
     }
     return true;
 }
@@ -495,70 +502,88 @@ void ClassificationSession::chooseClassCountByBic() {
     for (const auto& row : rows)
         if (row.classes == best)
             lowest = row.bic;
-    console << std::setw(9) << "classes" << std::setw(16) << "log-likelihood" << std::setw(14) << "BIC" << std::setw(10)
-        << "dBIC" << "\n";
-    for (const auto& row : rows)
-        console << std::setw(9) << (std::to_string(row.classes) + (row.classes == best ? " *" : "  ")) << std::setw(16)
-        << formatFixed(row.logLikelihood, 1) << std::setw(14) << formatFixed(row.bic, 1) << std::setw(10)
-        << formatFixed(row.bic - lowest, 1) << "\n";
-    if (best < 2) {
-        console << (best == 1 ? "BIC prefers a single class: no structure to split on these features\n"
-            : "BIC scan failed\n");
-        return;
+    if (best >= 2) {
+        // Mixture methods and Otsu keep their method with the new count; with none (or peaks, whose count is the
+        // number of peaks) the histogram mixture the scan just fitted is shown. Before the report, so that the table
+        // L was pressed for is the journal's latest entry, not this run's details.
+        classCount = best;
+        run(method == Method::None || method == Method::Peaks ? Method::HistogramMixture : method);
     }
-    console << "BIC chooses " << best << " classes\n";
-    classCount = best;
-    // Mixture methods and Otsu keep their method with the new count; with none (or peaks, whose count is the number of
-    // peaks) the histogram mixture the scan just fitted is shown.
-    run(method == Method::None || method == Method::Peaks ? Method::HistogramMixture : method);
+    const std::string title =
+        "Class count by BIC: " + (best > 0 ? std::to_string(best) : std::string("the scan failed"));
+    image.report(title, [&](std::ostream& out) {
+        out << ink::heading << std::setw(9) << "classes" << std::setw(16) << "log-likelihood" << std::setw(14) << "BIC"
+            << std::setw(10) << "dBIC" << ink::plain << "\n";
+        for (const auto& row : rows)
+            out << (row.classes == best ? ink::good : ink::plain) << std::setw(9)
+            << (std::to_string(row.classes) + (row.classes == best ? " *" : "  ")) << std::setw(16)
+            << formatFixed(row.logLikelihood, 1) << std::setw(14) << formatFixed(row.bic, 1) << std::setw(10)
+            << formatFixed(row.bic - lowest, 1) << "\n";
+        if (best >= 2)
+            out << ink::good << "BIC chooses " << best << " classes\n";
+        else
+            out << ink::note
+            << (best == 1 ? "BIC prefers a single class: no structure to split on these features\n"
+                : "BIC scan failed\n");
+        out << ink::plain;
+        });
 }
 
-void ClassificationSession::printClusterCenters(const classification::Clustering& clustering) const {
+void ClassificationSession::printClusterCenters(std::ostream& out, const classification::Clustering& clustering) const {
     const FeatureSet& set = featureSets()[featureSetIndex];
-    console << "  cluster centres (standardized: 0 = training mean, units of standard deviation)\n  " << std::setw(9)
-        << "cluster";
+    out << "  cluster centres (standardized: 0 = training mean, units of standard deviation)\n"
+        << ink::heading << "  " << std::setw(9) << "cluster";
     for (Feature feature : set.features)
-        console << std::setw(18) << classification::name(feature);
-    console << "\n";
+        out << std::setw(18) << classification::name(feature);
+    out << ink::plain << "\n";
     for (int c = 0; c < clustering.classCount; ++c) {
-        console << "  " << std::setw(9) << c + 1;
+        out << "  " << std::setw(9) << c + 1;
         for (int f = 0; f < clustering.centers.cols; ++f)
-            console << std::setw(18) << formatFixed(clustering.centers.at<float>(c, f), 3);
-        console << "\n";
+            out << std::setw(18) << formatFixed(clustering.centers.at<float>(c, f), 3);
+        out << "\n";
     }
 }
 
 void ClassificationSession::printStatistics() const {
     if (labels.empty()) {
-        console << "No class map: run a classification first (T, Y, P, K or E)\n";
+        image.showStatus("No class map: run a classification first (T, Y, P, K or E)", ViewBase::StatusKind::Answer,
+            console);
         return;
     }
+    image.report(std::string("Class statistics: ") + name(method) + ", " + std::to_string(shownClasses) + " classes",
+        [this](std::ostream& out) { writeStatistics(out); });
+}
+
+// Each class number in the colour the class has on the image.
+void ClassificationSession::writeStatistics(std::ostream& out) const {
     const cv::Mat& raw = rawData();
     const auto stats = classification::statistics(labels, raw, shownClasses);
-    console << "Per-class statistics of the " << (image.hasAssociatedRawData() ? "raw data" : "image")
+    const std::vector<cv::Scalar>& colors = image.getClassColors();
+    out << "Per-class statistics of the " << (image.hasAssociatedRawData() ? "raw data" : "image")
         << " (whole image):\n";
-    console << std::setw(8) << "class" << std::setw(11) << "pixels" << std::setw(8) << "share";
+    out << ink::heading << std::setw(8) << "class" << std::setw(11) << "pixels" << std::setw(8) << "share";
     if (raw.channels() > 1)
-        console << std::setw(5) << "ch";
-    console << std::setw(14) << "mean" << std::setw(14) << "std dev" << std::setw(14) << "min" << std::setw(14) << "max"
-        << "\n";
+        out << std::setw(5) << "ch";
+    out << std::setw(14) << "mean" << std::setw(14) << "std dev" << std::setw(14) << "min" << std::setw(14) << "max"
+        << ink::plain << "\n";
     const double total = static_cast<double>(labels.total());
     for (int c = 0; c < shownClasses; ++c)
         for (int ch = 0; ch < raw.channels(); ++ch) {
             const auto& s = stats[c];
-            console << std::setw(8) << (ch == 0 ? std::to_string(c + 1) : "") << std::setw(11)
+            const std::size_t index = static_cast<std::size_t>(c);
+            out << (index < colors.size() ? Ink{ colors[index] } : ink::plain) << std::setw(8)
+                << (ch == 0 ? std::to_string(c + 1) : "") << ink::plain << std::setw(11)
                 << (ch == 0 ? std::to_string(s.count()) : "") << std::setw(8)
                 << (ch == 0 ? percent(s.count() / total) : "");
             if (raw.channels() > 1)
-                console << std::setw(5) << ch;
+                out << std::setw(5) << ch;
             if (s.count() == 0) {
-                console << std::setw(14) << "-" << "\n";
+                out << std::setw(14) << "-" << "\n";
                 continue;
             }
-            console << std::setw(14) << formatSignificant(s.channels[ch].mean(), 6) << std::setw(14)
+            out << std::setw(14) << formatSignificant(s.channels[ch].mean(), 6) << std::setw(14)
                 << formatSignificant(s.channels[ch].stddev_sample(), 6) << std::setw(14)
-                << formatSignificant(s.minimum[ch], 6) << std::setw(14) << formatSignificant(s.maximum[ch], 6)
-                << "\n";
+                << formatSignificant(s.minimum[ch], 6) << std::setw(14) << formatSignificant(s.maximum[ch], 6) << "\n";
         }
 }
 

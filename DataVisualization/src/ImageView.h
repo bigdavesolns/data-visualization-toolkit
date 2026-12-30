@@ -12,12 +12,13 @@
 // Shows an image (grey or colour), with zooming and selections:
 //   - left drag zooms to the dragged rectangle (undo / redo with Ctrl-Z / Ctrl-Y);
 //   - right drag marks a selection (kept as a white frame) and shows its raw-data statistics in the status window;
-//     v prints them to the console;
-//   - right click shows the raw value under the mouse in the window title and the status window (on a floating
+//     v puts them in the journal;
+//   - right click shows the raw value under the mouse in the status bar and the status window (on a floating
 //     window, a right click hides that window instead; see ViewBase);
 //   - a grey image can be false-coloured with any colour map (built-in or custom), with an optional value spectrum
 //     strip at the right edge;
-//   - with keep-aspect on, the window takes the zoomed region's aspect ratio.
+//   - with keep-aspect on, the picture keeps the zoomed region's aspect ratio, centred in its pane; otherwise it
+//     fills the pane.
 //
 // Raw data. The image shown is usually a display version of some data (normalized to 8 bits, say). associateRawData()
 // links the original, same-sized matrix, so statistics and click readouts report the real values.
@@ -33,8 +34,8 @@
 // Settings changed by key (aspect, colour map, opacity) are acknowledged in the status window.
 //
 // Keys (while open): A aspect, Ctrl-Z / Ctrl-Y undo / redo zoom, C false colour, c next colour map, R reverse it,
-// S spectrum strip, p print the zoom history, v raw statistics, space print colour map and viewport, O show / hide the
-// class map, o class map opacity.
+// S spectrum strip, O show / hide the class map, o class map opacity; to the journal: p the zoom history, v raw
+// statistics, space colour map and viewport.
 class ImageView : public ViewBase {
 public:
     explicit ImageView(const std::string& windowHandle = "imageview");
@@ -77,7 +78,7 @@ public:
     bool isKeepAspect() const noexcept {
         return _aspectLocked;
     }
-    void setMaximumWindowSize(cv::Size size);
+    void setMaximumWindowSize(cv::Size size); // the room for the picture; in a pane, the pane's size replaces it
 
     // --- Zoom and selections --------------------------------------------------------------------------------------
     cv::Rect getCurrentLeftSelectRect() const noexcept { // the viewport
@@ -147,6 +148,7 @@ protected:
 
     bool canOpen() const override; // needs an image
     void onOpened() override;
+    void onPaneResized(cv::Size size) override;
     cv::Mat buildBaseView() const override;
     cv::Mat buildOverlay() const override;
     cv::Point convertWindowToImageCoordinates(const cv::Point& point) const override;
@@ -157,6 +159,8 @@ protected:
 
     void resetBuffers();
     void fitPlotToViewport();
+    bool hasSpectrumStrip() const noexcept;
+    static int spectrumWidth(int plotWidth) noexcept; // of the strip beside a picture this wide
     cv::Rect clippedImageRectangle(const cv::Point& first, const cv::Point& second) const;
     void drawPersistentRightSelection(cv::Mat& view) const;
     void viewportChanged();

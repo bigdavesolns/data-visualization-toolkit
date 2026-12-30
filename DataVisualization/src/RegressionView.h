@@ -13,11 +13,11 @@
 // Interactive regression analysis of one data series. A PlotView with two plots, the samples (plot 0) and the model
 // on screen (plot 1), that fits the models of Regression.h to the samples and owns the whole fitting session the
 // keyboard drives: which model is on screen, the side-by-side comparison, the iterative stage fit, stages kept by
-// hand, and the selection criterion. Console reports go to the stream given to the constructor (std::cout by default):
-// the reports keys ask for (F, I, k / u / U) always. Everything else goes to the window's status box (see ViewBase):
-// the fit or stage summary after m / n, acknowledgements (B, a k or u that could not act) and automatic announcements
-// (new data, entering or leaving stage mode); the console gets a copy when verbose (-v, see helpers.h), and also, for
-// the acknowledgements, while the window is closed. The plot, its title and caption follow every step.
+// hand, and the selection criterion. The reports keys ask for (F, I, k / u / U) go to the journal (ViewBase::report).
+// Everything else goes to the pane's status box (see ViewBase): the fit or stage summary after m / n, acknowledgements
+// (B, a k or u that could not act; in the journal while the pane is closed) and automatic announcements (new data,
+// entering or leaving stage mode). When verbose (-v, see helpers.h), the stream given to the constructor (std::cout by
+// default) gets a copy of the status text. The plot, its title and caption follow every step.
 //
 // Views (r cycles them; each shows the current model or stage):
 //   DataAndModel  observations, the fit, and the shaded area between them.
@@ -70,7 +70,7 @@ public:
     // --- Session actions (what the keys do) -------------------------------------------------------------------------
     void showNext();         // m: next model, or next stage in stage mode
     void showPrevious();     // n: previous model, or previous stage in stage mode
-    void compareModels();    // F: print every model side by side and show the best by the criterion
+    void compareModels();    // F: report every model side by side and show the best by the criterion
     void toggleStageMode();  // I: run (or reuse) the iterative fit and step through it; again to leave
     void toggleCriterion();  // B: AICc <-> BIC for F and I
     void keepStage();        // k: keep the fit shown as the next manual stage (stage mode: adopt stages up to here)

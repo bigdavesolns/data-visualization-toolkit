@@ -1,10 +1,9 @@
 #include "ViewManager.h"
 
 #include <algorithm>
-#include <chrono>
 #include <ostream>
-#include <thread>
 
+ViewManager::ViewManager(ViewHost& windowHost) : host(windowHost) {}
 ViewManager::~ViewManager() {
     closeAll();
 }
@@ -12,13 +11,17 @@ ViewManager::~ViewManager() {
 ViewBase& ViewManager::add(std::unique_ptr<ViewBase> view) {
     ViewBase& reference = *view;
     owned.push_back(std::move(view));
-    views.push_back(&reference);
+    attach(reference);
     return reference;
 }
 
 void ViewManager::attach(ViewBase& view) {
-    if (std::find(views.begin(), views.end(), &view) == views.end())
-        views.push_back(&view);
+    if (std::find(views.begin(), views.end(), &view) != views.end())
+        return;
+    views.push_back(&view);
+    view.setJournal(journal);
+    if (!view.hasSurface())
+        view.setSurface(host.createSurface(view));
 }
 
 void ViewManager::remove(ViewBase& view) {
@@ -29,6 +32,12 @@ void ViewManager::remove(ViewBase& view) {
     views.erase(found);
     owned.erase(std::remove_if(owned.begin(), owned.end(), [&](const auto& item) { return item.get() == &view; }),
         owned.end());
+}
+
+void ViewManager::setJournal(Journal* value) {
+    journal = value;
+    for (ViewBase* view : views)
+        view->setJournal(journal);
 }
 
 bool ViewManager::anyOpen() const {
@@ -58,17 +67,10 @@ bool ViewManager::toggleFloatingWindows() {
     return anyHidden;
 }
 
-int ViewManager::processEvents(int delayMs) {
+int ViewManager::tick() {
     for (ViewBase* view : views)
         view->update();
-    if (anyOpen()) {
-        lastKey = ViewBase::nextKey(cv::waitKey(std::max(1, delayMs))); // first any keys typed during an operation
-    }
-    else {
-        // Without a window HighGUI returns at once; sleep so a loop over this does not spin.
-        std::this_thread::sleep_for(std::chrono::milliseconds(std::max(1, delayMs)));
-        lastKey = -1;
-    }
+    lastKey = ViewBase::nextKey();
     if (lastKey == -1)
         return -1;
     if (keyDispatch) {
@@ -83,24 +85,11 @@ int ViewManager::processEvents(int delayMs) {
     return lastKey;
 }
 
-int ViewManager::runModal(ViewBase& view, int delayMs) {
-    const bool wasAttached = std::find(views.begin(), views.end(), &view) != views.end();
-    if (!wasAttached)
-        attach(view);
-    int key = -1;
-    if (view.open()) {
-        while (view.isOpen() && key == -1)
-            key = processEvents(delayMs);
-        view.close();
-    }
-    if (!wasAttached)
-        views.erase(std::find(views.begin(), views.end(), &view));
-    return key;
-}
-
 void ViewManager::printKeyHelp(std::ostream& out) const {
-    out << "Any window: right-click a caption, legend or status box to hide it; ` (backtick) - bring back every hidden "
-        "box in all windows (with none hidden: hide them all, for a clean picture)\n";
+    out << "Any pane: drag its title to move it, onto another pane for tabs, or out of the window; Ctrl-C copies the "
+        "picture of the pane last clicked\n";
+    out << "Any pane: right-click a caption, legend or status box to hide it; ` (backtick) - bring back every hidden "
+        "box in all panes (with none hidden: hide them all, for a clean picture)\n";
     for (const ViewBase* view : views)
         view->printKeyHelp(out);
 }

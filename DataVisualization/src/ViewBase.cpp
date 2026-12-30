@@ -12,7 +12,7 @@ namespace {
     // The status window wraps rather than reach across a wide view.
     constexpr int statusMaximumWidth = 460;
 
-    // Keys typed while followProgress() ran the message loop, oldest first.
+    // Keys not yet handled, oldest first.
     std::deque<int> typedKeys;
     // An Escape typed just after an operation ended was most likely meant to abort it, not to quit the program, so for a
     // moment it is ignored.
@@ -20,9 +20,32 @@ namespace {
     std::chrono::steady_clock::time_point escapeGuardEnd{};
     constexpr std::chrono::milliseconds abortNoticeTime{ 1000 };
     constexpr int escapeKey = 27;
-    void queueKey(int key) {
-        if (key != -1)
-            typedKeys.push_back(key);
+
+    int operationsRunning = 0; // followProgress() calls under way
+
+    // Removes every waiting Escape; true when there was one.
+    bool takeEscape() {
+        const auto kept = std::remove(typedKeys.begin(), typedKeys.end(), escapeKey);
+        const bool found = kept != typedKeys.end();
+        typedKeys.erase(kept, typedKeys.end());
+        return found;
+    }
+
+    // 'frame' as 8-bit BGR, the way it is to look on screen: 16-bit images show their high byte, float images 0..1.
+    // Shares the pixels when it is 8-bit BGR already.
+    cv::Mat toDisplay(const cv::Mat& frame) {
+        cv::Mat view = frame;
+        if (view.depth() != CV_8U) {
+            const double scale = view.depth() == CV_16U ? 1.0 / 257.0
+                : view.depth() == CV_32F || view.depth() == CV_64F ? 255.0
+                : 1.0;
+            frame.convertTo(view, CV_8U, scale);
+        }
+        if (view.channels() == 1)
+            cv::cvtColor(view, view, cv::COLOR_GRAY2BGR);
+        else if (view.channels() == 4)
+            cv::cvtColor(view, view, cv::COLOR_BGRA2BGR);
+        return view;
     }
 } // namespace
 
@@ -40,31 +63,36 @@ ViewBase::ViewBase(const std::string& windowHandle)
 }
 
 ViewBase::~ViewBase() {
+    surface.reset(); // first: the pane points at this view
     for (const auto& window : floatingWindows)
         window->onChanged = nullptr; // a window may outlive this view (shared_ptr held elsewhere)
-    if (isOpen())
-        cv::destroyWindow(_handle);
 }
 
 // =====================================================================================================================
-// Window
+// Pane
 // =====================================================================================================================
 
+void ViewBase::setSurface(std::unique_ptr<ViewSurface> value) {
+    surface = std::move(value);
+    if (surface) {
+        surface->setTitle(_title);
+        surface->setUserClosable(_userClosable);
+    }
+}
+
 bool ViewBase::isOpen() const {
-    return _windowCreated && cv::getWindowProperty(_handle, cv::WND_PROP_VISIBLE) >= 1.0;
+    return _opened && surface && surface->isShown();
 }
 
 bool ViewBase::open() {
     if (isOpen())
         return true;
-    if (!canOpen())
+    if (!surface || !canOpen())
         return false;
     resetMouseState();
-    cv::namedWindow(_handle, cv::WINDOW_NORMAL);
-    _windowCreated = true;
-    cv::setWindowTitle(_handle, _title);
-    cv::setMouseCallback(_handle, _processMouse ? mouseCallback : nullptr, _processMouse ? this : nullptr);
-    cv::resizeWindow(_handle, plotsize);
+    _opened = true;
+    surface->show();
+    setPaneSize(surface->size());
     onOpened();
     poll();
     invalidateView();
@@ -73,14 +101,10 @@ bool ViewBase::open() {
 }
 
 void ViewBase::close() {
-    if (!_windowCreated)
+    if (!_opened)
         return;
-    if (isOpen()) {
-        cv::setMouseCallback(_handle, nullptr, nullptr);
-        cv::destroyWindow(_handle);
-        cv::waitKey(1); // lets HighGUI process the destruction
-    }
-    _windowCreated = false;
+    surface->hide();
+    _opened = false;
     resetMouseState();
     onClosed();
 }
@@ -95,13 +119,19 @@ bool ViewBase::toggleOpen() {
 
 void ViewBase::setTitle(const std::string& title) {
     _title = title;
-    if (isOpen())
-        cv::setWindowTitle(_handle, _title);
+    if (surface)
+        surface->setTitle(_title);
 }
 
 void ViewBase::setTitleAddOn(const std::string& addOn) const {
     if (isOpen())
-        cv::setWindowTitle(_handle, _title + addOn);
+        surface->setReadout(addOn);
+}
+
+void ViewBase::setUserClosable(bool closable) {
+    _userClosable = closable;
+    if (surface)
+        surface->setUserClosable(closable);
 }
 
 void ViewBase::setWindowSize(cv::Size size) {
@@ -111,18 +141,19 @@ void ViewBase::setWindowSize(cv::Size size) {
     resizeWindow(size);
 }
 
+void ViewBase::setPaneSize(cv::Size size) {
+    if (size.width > 0 && size.height > 0 && size != maxplotsize)
+        onPaneResized(size);
+}
+
 void ViewBase::resizeWindow(cv::Size size) {
     plotsize = size;
-    if (isOpen())
-        cv::resizeWindow(_handle, plotsize);
     invalidateView();
 }
 
 void ViewBase::setMouseInputProcessing(bool enabled, bool showCoordinates) {
     _processMouse = enabled || showCoordinates;
     _showMousePosition = showCoordinates;
-    if (isOpen())
-        cv::setMouseCallback(_handle, _processMouse ? mouseCallback : nullptr, _processMouse ? this : nullptr);
 }
 
 void ViewBase::resetMouseState() noexcept {
@@ -145,6 +176,9 @@ bool ViewBase::canOpen() const {
 }
 void ViewBase::onOpened() {}
 void ViewBase::onClosed() {}
+void ViewBase::onPaneResized(cv::Size size) {
+    setWindowSize(size);
+}
 void ViewBase::poll() {}
 bool ViewBase::handleKey(int) {
     return false;
@@ -176,8 +210,8 @@ void ViewBase::invalidateView(bool rebuildBase, bool rebuildOverlay) {
 
 void ViewBase::update() {
     if (!isOpen()) {
-        if (_windowCreated) { // closed by the user (window close button)
-            _windowCreated = false;
+        if (_opened) { // closed by the user (the pane's close button)
+            _opened = false;
             resetMouseState();
             onClosed();
         }
@@ -203,7 +237,7 @@ void ViewBase::updateView() {
     if (viewCache.empty())
         return;
     const bool overlay = _redrawOverlay || _lDragging || _rDragging;
-    cv::imshow(_handle, withProgress(overlay ? buildOverlay() : viewCache));
+    surface->present(withProgress(overlay ? buildOverlay() : viewCache));
     _redrawOverlay = _redrawProgress = false;
 }
 
@@ -331,17 +365,28 @@ std::vector<ViewBase::PlacedWindow> ViewBase::layoutFloatingWindows(const cv::Si
 }
 
 // =====================================================================================================================
-// Progress indicator
+// Keys
 // =====================================================================================================================
 
-int ViewBase::nextKey(int key) {
-    if (key != escapeKey || std::chrono::steady_clock::now() >= escapeGuardEnd)
-        queueKey(key);
+void ViewBase::queueKey(int key) {
+    if (key == escapeKey && operationsRunning == 0 && std::chrono::steady_clock::now() < escapeGuardEnd)
+        return;
+    typedKeys.push_back(key);
+}
+int ViewBase::nextKey() {
     if (typedKeys.empty())
         return -1;
     const int oldest = typedKeys.front();
     typedKeys.pop_front();
     return oldest;
+}
+
+// =====================================================================================================================
+// Progress indicator
+// =====================================================================================================================
+
+bool ViewBase::isOperationRunning() noexcept {
+    return operationsRunning > 0;
 }
 
 void ViewBase::showProgress(const std::string& text, double fraction) {
@@ -368,21 +413,14 @@ void ViewBase::abortProgress() {
 }
 
 // The indicator goes over the finished frame, never into viewCache: updating it then costs a copy rather than a
-// redraw of the content, and renderView() stays clean. The frame becomes 8-bit BGR, converted the way cv::imshow()
-// would show it, so the bar keeps its colour over a grey image. Without an indicator the frame is returned as it is.
+// redraw of the content, and renderView() stays clean. The result is what the pane shows: 8-bit BGR, so the bar keeps
+// its colour over a grey image.
 cv::Mat ViewBase::withProgress(const cv::Mat& frame) {
     progressArea = {};
-    if (!progressWindow->isShown() || frame.empty())
-        return frame;
-    cv::Mat view;
-    const double scale = frame.depth() == CV_16U ? 1.0 / 257.0
-        : frame.depth() == CV_32F || frame.depth() == CV_64F ? 255.0
-        : 1.0;
-    frame.convertTo(view, CV_8U, scale); // a copy, whatever the depth
-    if (view.channels() == 1)
-        cv::cvtColor(view, view, cv::COLOR_GRAY2BGR);
-    else if (view.channels() == 4)
-        cv::cvtColor(view, view, cv::COLOR_BGRA2BGR);
+    cv::Mat view = toDisplay(frame);
+    if (!progressWindow->isShown() || view.empty())
+        return view;
+    view = view.clone();
     const cv::Rect area = floatingArea(view.size()) & cv::Rect(0, 0, view.cols, view.rows);
     const cv::Size size = progressWindow->measure(std::max(1, area.width - 2 * FloatingWindow::margin));
     progressArea = cv::Rect(area.x + (area.width - size.width) / 2, area.y + (area.height - size.height) / 2,
@@ -396,13 +434,24 @@ cv::Mat ViewBase::withProgress(const cv::Mat& frame) {
 // The showing side of runWithProgress: waits for the work, and once an indicator is due, keeps it up to date and the
 // message loop running (so the windows repaint and do not count as hung). 'isDone' waits up to the given time.
 //
+// The message loop runs inside the program's own step here, so MainWindow holds back further steps meanwhile (see
+// isOperationRunning): views are not updated and keys not handled until this returns, only queued.
+//
 // Escape, in any of the program's windows, asks the work to stop. The notice shows at once, but this returns only when
 // the work has really stopped (at its next report), since it still uses the caller's data until then. The notice stays
 // up for the rest of its second while the program carries on; update() removes it.
 void ViewBase::followProgress(const std::string& text, ProgressState& state,
     const std::function<bool(std::chrono::milliseconds)>& isDone) {
     constexpr std::chrono::milliseconds pollInterval{ 20 };
-    constexpr int frameMs = 30;
+    constexpr std::chrono::milliseconds frameTime{ 30 };
+    struct Running {
+        Running() {
+            ++operationsRunning;
+        }
+        ~Running() {
+            --operationsRunning;
+        }
+    } running;
     const auto start = std::chrono::steady_clock::now();
     ViewBase* shownOn = nullptr;
     const auto takeDown = [&shownOn] {
@@ -411,9 +460,8 @@ void ViewBase::followProgress(const std::string& text, ProgressState& state,
         shownOn->dismissProgress();
         if (shownOn->isOpen()) { // repaint at once: whatever follows may keep this thread busy again
             shownOn->updateView();
-            const int key = cv::waitKey(1);
-            if (key != escapeKey)
-                queueKey(key);
+            shownOn->surface->processEvents(std::chrono::milliseconds(1));
+            takeEscape(); // too late to abort anything
         }
         shownOn = nullptr;
         };
@@ -422,7 +470,8 @@ void ViewBase::followProgress(const std::string& text, ProgressState& state,
         ViewBase* host = isOpen() ? this
             : progressFallback != nullptr && progressFallback->isOpen() ? progressFallback
             : nullptr;
-        // Until an indicator is due (or with no window to show it) just wait; after that, waitKey() does the waiting.
+        // Until an indicator is due (or with no pane to show it) just wait; after that, processEvents() does the
+        // waiting.
         if (isDone(due && host != nullptr ? std::chrono::milliseconds(0) : pollInterval))
             break;
         const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
@@ -442,11 +491,8 @@ void ViewBase::followProgress(const std::string& text, ProgressState& state,
         }
         if (host->_redrawProgress || host->_redrawBase)
             host->updateView();
-        const int key = cv::waitKey(frameMs);
-        if (key != escapeKey) {
-            queueKey(key);
-        }
-        else if (!state.isAbortRequested()) {
+        host->surface->processEvents(frameTime);
+        if (takeEscape() && !state.isAbortRequested()) {
             state.requestAbort();
             typedKeys.clear(); // whatever was typed ahead goes with it
             host->showProgress(text, std::min(state.getFraction(), 0.99)); // also if it had been dismissed
@@ -492,18 +538,39 @@ std::string ViewBase::getCaption() const {
 
 void ViewBase::showStatus(const std::string& text, StatusKind kind, std::ostream& console) {
     statusWindow->setText(text);
-    echoStatus(text, kind, console);
+    echoStatus(kind, console);
 }
 void ViewBase::showStatus(std::vector<TextWindow::Line> lines, StatusKind kind, std::ostream& console) {
     statusWindow->setLines(std::move(lines));
-    echoStatus(statusWindow->getText(), kind, console);
+    echoStatus(kind, console);
 }
-void ViewBase::echoStatus(const std::string& text, StatusKind kind, std::ostream& console) const {
-    if (!text.empty() && (isVerbose() || (kind == StatusKind::Answer && !isOpen())))
-        console << text << (text.back() == '\n' ? "" : "\n");
+void ViewBase::echoStatus(StatusKind kind, std::ostream& console) const {
+    const std::vector<TextWindow::Line>& lines = statusWindow->getLines();
+    if (lines.empty())
+        return;
+    const bool unseen = kind == StatusKind::Answer && !isOpen();
+    if (unseen && journal != nullptr)
+        journal->add(lines.front().text(), lines, { true, true }); // the journal echoes it when verbose
+    else if (unseen || isVerbose())
+        console << statusWindow->getText() << "\n";
 }
 void ViewBase::clearStatus() {
     statusWindow->clear();
+}
+
+void ViewBase::report(const std::string& title, const std::function<void(std::ostream&)>& write,
+    JournalOptions options) const {
+    JournalText text;
+    write(text);
+    report(title, text.takeLines(), options);
+}
+void ViewBase::report(const std::string& title, std::vector<TextWindow::Line> lines, JournalOptions options) const {
+    if (journal != nullptr) {
+        journal->add(title, std::move(lines), options);
+        return;
+    }
+    for (const TextWindow::Line& line : lines)
+        std::cout << line.text() << "\n";
 }
 
 void ViewBase::setShowOverlays(bool show) {
@@ -601,50 +668,41 @@ void ViewBase::onRightDragDone() {
     _rDraggingDone = false;
 }
 
-void ViewBase::mouseCallback(int event, int x, int y, int, void* userData) {
-    auto* view = static_cast<ViewBase*>(userData);
-    if (view == nullptr || !view->_processMouse)
+// Only notes what happened; update() acts on it.
+void ViewBase::handleMouse(MouseInput input, const cv::Point& point) {
+    if (!_processMouse)
         return;
-
-    const cv::Point point(x, y);
-    switch (event) {
-    case cv::EVENT_MOUSEMOVE:
-        view->_currPos = point;
-        view->_mouseMoved = true;
-        view->_redrawOverlay = view->_lDragging || view->_rDragging;
-        if (view->_showMousePosition)
-            view->setTitleAddOn("  RAW: " + toString(point) +
-                "  IMG: " + toString(view->convertWindowToImageCoordinates(point)));
+    _currPos = point;
+    switch (input) {
+    case MouseInput::Move:
+        _mouseMoved = true;
+        _redrawOverlay = _lDragging || _rDragging;
+        if (_showMousePosition)
+            setTitleAddOn("  RAW: " + toString(point) + "  IMG: " + toString(convertWindowToImageCoordinates(point)));
         break;
-    case cv::EVENT_LBUTTONDOWN:
-        view->_lbtnLanding = view->_currPos = point;
-        view->_lDragging = true;
+    case MouseInput::LeftDown:
+        _lbtnLanding = point;
+        _lDragging = true;
         break;
-    case cv::EVENT_RBUTTONDOWN:
-        view->_rbtnLanding = view->_currPos = point;
-        view->_rDragging = true;
+    case MouseInput::RightDown:
+        _rbtnLanding = point;
+        _rDragging = true;
         break;
-    case cv::EVENT_LBUTTONUP:
-        view->_currPos = point;
-        view->_lDragging = false;
-        view->_lDraggingDone = true;
-        view->_redrawOverlay = true; // remove the drag feedback
+    case MouseInput::LeftUp:
+        _lDragging = false;
+        _lDraggingDone = true;
+        _redrawOverlay = true; // remove the drag feedback
         break;
-    case cv::EVENT_RBUTTONUP:
-        view->_currPos = point;
-        view->_rDragging = false;
-        view->_rDraggingDone = true;
-        view->_redrawOverlay = true;
+    case MouseInput::RightUp:
+        _rDragging = false;
+        _rDraggingDone = true;
+        _redrawOverlay = true;
         break;
-    case cv::EVENT_LBUTTONDBLCLK:
-        view->_currPos = point;
-        view->_lDoubleClick = true;
+    case MouseInput::LeftDoubleClick:
+        _lDoubleClick = true;
         break;
-    case cv::EVENT_RBUTTONDBLCLK:
-        view->_currPos = point;
-        view->_rDoubleClick = true;
-        break;
-    default:
+    case MouseInput::RightDoubleClick:
+        _rDoubleClick = true;
         break;
     }
 }

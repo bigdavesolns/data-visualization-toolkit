@@ -11,36 +11,44 @@
 #include <type_traits>
 #include <vector>
 
-#include <opencv2/highgui.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include "FloatingWindow.h"
+#include "Journal.h"
 #include "Progress.h"
 #include "ProgressWindow.h"
+#include "ViewSurface.h"
 
-// The parts every view shares: one HighGUI window, its title, its mouse input, cached drawing, and a list of floating
-// windows (caption, status, legends, ...) drawn over the content.
+// The parts every view shares: one pane of the program's window, its title, its mouse input, cached drawing, and a
+// list of floating windows (caption, status, legends, ...) drawn over the content.
 //
-// Lifetime. A view is created closed. open() creates the window (if canOpen() agrees) and close() destroys it; the
-// view keeps its state in between, so it can be closed and reopened at will. A ViewManager calls update() on every open
-// view many times a second; that is where mouse events are delivered (the on...() hooks) and the window is redrawn.
-// Views are neither copyable nor movable, since the window's mouse callback points at the view.
+// Toolkit. A view draws into a cv::Mat and knows nothing of Qt: its pane is a ViewSurface (see ViewSurface.h), given
+// to it by the ViewManager. The pane calls handleMouse() and setPaneSize(), and keys go through queueKey(). A view
+// without a surface cannot be opened, but works otherwise (renderView() gives its picture).
 //
-// Drawing. buildBaseView() draws the content; the floating windows go on top of it and the result is cached. While
-// something changes quickly (a drag, a cursor guide) buildOverlay() draws over a copy of the cache instead of
-// redrawing everything. invalidateView() asks for either on the next update(). renderView() hands out the picture as
-// shown (content and floating windows), e.g. for a report.
+// Lifetime. A view is created closed. open() shows its pane (if canOpen() agrees) and close() hides it; the view keeps
+// its state in between, so it can be closed and reopened at will. A ViewManager calls update() on every open view many
+// times a second; that is where mouse events are delivered (the on...() hooks) and the pane is redrawn. Views are
+// neither copyable nor movable, since the pane points at the view.
+//
+// Drawing. buildBaseView() draws the content at the size of the pane (plotsize); the floating windows go on top of it
+// and the result is cached. While something changes quickly (a drag, a cursor guide) buildOverlay() draws over a copy
+// of the cache instead of redrawing everything. invalidateView() asks for either on the next update(). renderView()
+// hands out the picture as shown (content and floating windows), e.g. for a report.
 //
 // Floating windows. Any view can add FloatingWindow objects (addFloatingWindow) and lays them out over
 // floatingArea(): docked ones by dock (see layoutFloatingWindows), placed ones at their coordinates, on top. Every view
 // has two TextWindows of its own, both empty (and so not drawn) until given text:
 //   - the caption, docked top right (setCaption): what the view shows;
 //   - the status window, docked bottom right (showStatus): what just happened - progress, automatic reports, the
-//     acknowledgement of a key. This is where status text goes instead of the console; the console gets it too only
-//     when verbose (-v), or, for answers to a key, when the window is closed and so cannot show it.
+//     acknowledgement of a key. Answers to a key go to the journal instead when the pane is closed and so cannot show
+//     them; the console gets a copy when verbose (-v).
 // Mouse: a left click on a floating window goes to it first (FloatingWindow::onClick) and reaches the view only if it
 // is not consumed; a right click on one hides it (if it is user-hideable) and never reaches the view. The backtick
 // key reveals them all again (ViewManager takes it for every view at once).
+//
+// Reports. What a key exists to print (a table, statistics, the help) goes through report(), which makes it an entry of
+// the program's journal (see Journal.h).
 //
 // Progress. Work that may take a while goes through runWithProgress(): an operation that takes, or is going to take,
 // longer than a second gets a progress indicator (ProgressWindow) over the middle of the view until it is done, and
@@ -49,13 +57,22 @@
 // click nor the backtick affects it.
 //
 // Keys. A ViewManager offers every key press to its views through handleKey(); a view returns true for the keys it
-// acts on. printKeyHelp() describes them.
+// acts on. printKeyHelp() describes them. Keys go to every view, whichever pane has the focus.
 class ViewBase {
 public:
     // How far status text reaches beyond the status window (see showStatus).
     enum class StatusKind {
-        Automatic, // progress, automatic reports: the console only when verbose
-        Answer,    // the response to a key: also the console whenever the window is closed, so it is never lost
+        Automatic, // progress, automatic reports: only shown in the pane
+        Answer,    // the response to a key: goes to the journal while the pane is closed, so it is never lost
+    };
+    enum class MouseInput {
+        Move,
+        LeftDown,
+        LeftUp,
+        LeftDoubleClick,
+        RightDown,
+        RightUp,
+        RightDoubleClick,
     };
 
     explicit ViewBase(const std::string& windowHandle = "viewbasewindow");
@@ -63,11 +80,11 @@ public:
     ViewBase(const ViewBase&) = delete;
     ViewBase& operator=(const ViewBase&) = delete;
 
-    // --- Window ---------------------------------------------------------------------------------------------------
-    bool open();         // creates and shows the window; false when there is nothing to show yet (see canOpen)
-    void close();        // destroys the window; the view keeps its state
+    // --- Pane -----------------------------------------------------------------------------------------------------
+    bool open();         // shows the pane; false when there is nothing to show yet (see canOpen)
+    void close();        // hides the pane; the view keeps its state
     bool toggleOpen();   // open() when closed, close() when open; returns whether it is open afterwards
-    bool isOpen() const; // false also once the user closes the window with its close button
+    bool isOpen() const; // false also once the user closes the pane with its close button
     const std::string& getHandle() const noexcept {
         return _handle;
     }
@@ -75,8 +92,10 @@ public:
     const std::string& getTitle() const noexcept {
         return _title;
     }
-    void setTitleAddOn(const std::string& addOn) const; // shown after the title, e.g. a cursor readout
-    void setWindowSize(cv::Size size);                  // content size in pixels
+    void setTitleAddOn(const std::string& addOn) const; // a passing readout, shown in the program's status bar
+    void setUserClosable(bool closable); // off for a program's main view: its pane then has no close button
+    // Content size in pixels. While the view is in a pane, the pane's size replaces it.
+    void setWindowSize(cv::Size size);
     cv::Size getWindowSize() const noexcept {
         return plotsize;
     }
@@ -86,8 +105,21 @@ public:
         return _processMouse;
     }
 
-    // The picture as the window shows it (or would, when closed): content plus floating windows. A copy.
+    // The picture as the pane shows it (or would, when closed): content plus floating windows. A copy.
     cv::Mat renderView() const;
+
+    // --- Driven by the pane and its toolkit -------------------------------------------------------------------------
+    void setSurface(std::unique_ptr<ViewSurface> surface); // by ViewManager, once, before the first open()
+    bool hasSurface() const noexcept {
+        return surface != nullptr;
+    }
+    void handleMouse(MouseInput input, const cv::Point& point); // 'point' in pixels of the picture shown
+    void setPaneSize(cv::Size size);
+    // Puts 'key' (a character code; Ctrl-A..Z are 1..26, Escape 27) behind the keys not yet handled.
+    static void queueKey(int key);
+    static int nextKey(); // the oldest of them, -1 when there is none
+    // True while any view's runWithProgress() is waiting for its work.
+    static bool isOperationRunning() noexcept;
 
     // --- Driven by ViewManager ------------------------------------------------------------------------------------
     // One tick while open: poll(), pending mouse events, then a redraw if anything asked for one.
@@ -115,7 +147,8 @@ public:
     }
 
     // The status window (bottom right). Shows 'text' (one line per '\n'; empty clears it) and copies it to 'console'
-    // as 'kind' says. The rich form takes styled lines; the console gets their plain text.
+    // when verbose. While the pane is closed, an Answer goes to the journal. The rich form takes styled lines; the
+    // console gets their plain text.
     void showStatus(const std::string& text, StatusKind kind = StatusKind::Automatic,
         std::ostream& console = std::cout);
     void showStatus(std::vector<TextWindow::Line> lines, StatusKind kind = StatusKind::Automatic,
@@ -135,6 +168,16 @@ public:
     bool hasUserHiddenFloatingWindows() const;
     // Undoes every user hide: overlays on, every right-click-hidden window back (the backtick key).
     void revealFloatingWindows();
+
+    // --- Reports ----------------------------------------------------------------------------------------------------
+    // Adds what 'write' writes to the journal, under 'title', which says what produced it. 'write' gets a stream that
+    // understands colours (ink:: in Journal.h). Without a journal, it writes to the console.
+    void report(const std::string& title, const std::function<void(std::ostream& out)>& write,
+        JournalOptions options = {}) const;
+    void report(const std::string& title, std::vector<TextWindow::Line> lines, JournalOptions options = {}) const;
+    void setJournal(Journal* value) noexcept { // non-owning; by ViewManager
+        journal = value;
+    }
 
     // --- Progress indicator ---------------------------------------------------------------------------------------
     // Runs 'work' (called as work(const Progress& progress)) and returns its result, keeping the windows alive
@@ -182,17 +225,15 @@ public:
         return *progressWindow;
     }
 
-    // For ViewManager: puts 'key' (-1: none) behind the keys typed while an indicator was up, and returns the oldest.
-    static int nextKey(int key);
-
 protected:
     // --- Hooks for derived views ----------------------------------------------------------------------------------
-    virtual bool canOpen() const;              // default: always
-    virtual void onOpened();                   // after the window exists, before its first drawing
-    virtual void onClosed();                   // after the window is gone
-    virtual void poll();                       // every tick while open, before mouse events (follow sources)
-    virtual cv::Mat buildBaseView() const = 0; // the content, without floating windows
-    virtual cv::Mat buildOverlay() const;      // over a copy of the cache; default: the cache unchanged
+    virtual bool canOpen() const;               // default: always
+    virtual void onOpened();                    // after the pane is shown, before its first drawing
+    virtual void onClosed();                    // after the pane is gone
+    virtual void onPaneResized(cv::Size size);  // default: setWindowSize(), so the content fills the pane
+    virtual void poll();                        // every tick while open, before mouse events (follow sources)
+    virtual cv::Mat buildBaseView() const = 0;  // the content, without floating windows
+    virtual cv::Mat buildOverlay() const;       // over a copy of the cache; default: the cache unchanged
     virtual cv::Rect floatingArea(const cv::Size& view) const; // where floating windows go; default: the content
     virtual cv::Point convertWindowToImageCoordinates(const cv::Point& point) const; // default: unchanged
     virtual cv::Point convertImageToWindowCoordinates(const cv::Point& point) const; // default: unchanged
@@ -208,7 +249,7 @@ protected:
 
     // --- Services for derived views -------------------------------------------------------------------------------
     void invalidateView(bool rebuildBase = true, bool rebuildOverlay = false);
-    void resizeWindow(cv::Size size); // sets plotsize and resizes the open window
+    void resizeWindow(cv::Size size); // sets plotsize, the size of the content; the pane keeps its own
     cv::Point getMouseCurrentPosition() const noexcept {
         return _currPos;
     }
@@ -232,14 +273,14 @@ protected:
     };
     std::vector<PlacedWindow> layoutFloatingWindows(const cv::Size& view) const;
 
-    std::string _title;     // window title
-    std::string _handle;    // internal window name
+    std::string _title;     // pane title
+    std::string _handle;    // internal name
     cv::Point _lbtnLanding; // where the left button went down
     cv::Point _rbtnLanding; // where the right button went down
     cv::Point _currPos;     // last reported mouse position
 
     bool _processMouse{ false };      // whether to process mouse messages
-    bool _showMousePosition{ false }; // whether to show the mouse location in the window title
+    bool _showMousePosition{ false }; // whether to show the mouse location in the readout
     bool _redrawBase{ false };        // rebuild the cache on the next update
     bool _redrawOverlay{ false };     // draw the overlay over the cache on the next update
     bool _mouseMoved{ false };
@@ -253,11 +294,10 @@ protected:
     bool _rDraggingDone{ false };
 
     cv::Mat viewCache;               // content plus floating windows, as last shown
-    cv::Size maxplotsize{ 1600, 900 }; // largest window size
-    cv::Size plotsize{ 1600, 900 };    // current window size
+    cv::Size maxplotsize{ 1600, 900 }; // room for the content: the pane's size once there is one
+    cv::Size plotsize{ 1600, 900 };    // current content size
 
 private:
-    static void mouseCallback(int event, int x, int y, int flags, void* userData);
     void attachFloatingWindow(const std::shared_ptr<FloatingWindow>& window);
     void fireMouseEvents();
     void updateView();
@@ -268,10 +308,13 @@ private:
     const PlacedWindow* floatingWindowAt(const cv::Point& point) const; // topmost, as last drawn
     bool deliverClickToFloatingWindow(const cv::Point& point);
     bool hideFloatingWindowAt(const cv::Point& point);
-    void echoStatus(const std::string& text, StatusKind kind, std::ostream& console) const; // the console copy
+    void echoStatus(StatusKind kind, std::ostream& console) const; // the journal's or console's copy
     void resetMouseState() noexcept;
 
-    bool _windowCreated{ false };
+    std::unique_ptr<ViewSurface> surface; // the pane; none until setSurface()
+    Journal* journal{ nullptr };
+    bool _userClosable{ true };
+    bool _opened{ false }; // open() succeeded and neither close() nor update() has seen the pane go since
     bool _showOverlays{ true };
     std::shared_ptr<TextWindow> caption;
     std::shared_ptr<TextWindow> statusWindow;

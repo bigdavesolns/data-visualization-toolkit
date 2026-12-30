@@ -264,7 +264,7 @@ void HistoView::applyIntensitySelection() {
     invalidateView();
 }
 
-// After every new selection: an automatic report, so the status window (s prints it to the console on demand).
+// After every new selection: an automatic report, so the status window (s puts it in the journal on demand).
 void HistoView::reportSelectedRawStatistics() {
     if (hasIntensitySelection() || hasPopulationSelection()) {
         std::ostringstream report;
@@ -358,7 +358,7 @@ bool HistoView::handleKey(int key) {
                 : "Selections will colour everything but the selected range");
         return true;
     case 's':
-        printSelectedRawStatistics(std::cout);
+        report("Histogram selection statistics", [this](std::ostream& out) { printSelectedRawStatistics(out); });
         return true;
     case 'x':
         clearSelections();

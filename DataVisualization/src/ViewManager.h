@@ -7,21 +7,9 @@
 
 #include "ViewBase.h"
 
-// Runs every view of the program: owns (or borrows) the views, pumps the HighGUI message loop, delivers each view's
-// mouse events and redraws, and offers key presses to the views before handing the rest to the program.
-//
-// Typical program loop:
-//
-//     ViewManager views;
-//     auto& image = views.emplace<ImageView>();
-//     auto& plot = views.emplace<RegressionView>();
-//     image.setImage(picture);
-//     image.open();
-//     while (views.anyOpen()) {
-//         const int key = views.processEvents(); // -1: no key, or a view acted on it
-//         if (key == 27) break;
-//         if (key == 'M') plot.toggleOpen();
-//     }
+// Runs every view of the program: owns (or borrows) the views, gets each one its pane from the program's window (the
+// ViewHost), delivers their mouse events and redraws, and offers key presses to the views before handing the rest to
+// the program. The window runs the message loop and calls tick(); see MainWindow.h for a typical program.
 //
 // Views are updated in the order they were added, so a view that follows another (HistoView follows an ImageView)
 // should be added after it; it then sees the other view's changes in the same tick. Keys go to the views in the same
@@ -34,7 +22,7 @@ class ViewManager {
 public:
     static constexpr int floatingWindowKey = '`';
 
-    ViewManager() = default;
+    explicit ViewManager(ViewHost& host); // must outlive the manager and every view added to it
     ~ViewManager();
     ViewManager(const ViewManager&) = delete;
     ViewManager& operator=(const ViewManager&) = delete;
@@ -50,20 +38,23 @@ public:
     void attach(ViewBase& view);                   // borrows: the caller keeps 'view' alive while it is attached
     void remove(ViewBase& view);                   // closes it; destroys it if owned
 
+    // The journal every view, present and future, reports to (see ViewBase::report). Non-owning.
+    void setJournal(Journal* value);
+
     std::size_t size() const noexcept {
         return views.size();
     }
     bool anyOpen() const;
     void closeAll();
 
-    // One pass of the message loop: updates every open view, waits up to 'delayMs' for a key, and offers it to the
-    // views (see setKeyDispatch). Returns the key when no view took it, otherwise -1.
-    int processEvents(int delayMs = 10);
-    int getLastKey() const noexcept { // the key read by the last processEvents(), whether or not a view took it
+    // One pass of the program: updates every open view, then offers the oldest waiting key to the views (see
+    // setKeyDispatch). Returns the key when no view took it, otherwise -1.
+    int tick();
+    int getLastKey() const noexcept { // the key read by the last tick(), whether or not a view took it
         return lastKey;
     }
-    // Whether processEvents() offers keys to the views, the backtick included (on by default). Off: every key goes
-    // to the program.
+    // Whether tick() offers keys to the views, the backtick included (on by default). Off: every key goes to the
+    // program.
     void setKeyDispatch(bool enabled) noexcept {
         keyDispatch = enabled;
     }
@@ -75,14 +66,12 @@ public:
     // whether the windows are shown afterwards.
     bool toggleFloatingWindows();
 
-    // Opens 'view' and runs the loop (all views stay live) until it is closed or a key reaches the program; closes
-    // the view again and returns that key (-1 if it was closed, or could not be opened).
-    int runModal(ViewBase& view, int delayMs = 10);
-
     // The manager's own keys, then every view's printKeyHelp(), in order.
     void printKeyHelp(std::ostream& out) const;
 
 private:
+    ViewHost& host;
+    Journal* journal{ nullptr };
     std::vector<ViewBase*> views;                 // update and key order
     std::vector<std::unique_ptr<ViewBase>> owned; // the ones the manager destroys
     bool keyDispatch{ true };

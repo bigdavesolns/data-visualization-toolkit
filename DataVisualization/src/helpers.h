@@ -19,13 +19,13 @@
 // ---------------------------------------------------------------------------------------------------------------------
 //
 // Two kinds of output:
-//   - what the user asked for with a key (help, statistics, model tables, a report the key exists to print): written
-//     straight to the console, always;
+//   - what the user asked for with a key (help, statistics, model tables, a report the key exists to print): an entry
+//     in the journal (ViewBase::report, Journal.h), which copies it to the console when verbose (the -v option);
 //   - status text: progress notes ("fitting..."), automatic reports (after a mouse selection, a zoom, a data switch),
 //     acknowledgements of a key (a new setting, why a key could not do its job), and extra detail after a key's own
 //     result. Shown in the status window of the view it concerns (ViewBase::showStatus), and copied to the console
-//     only when verbose (the -v option) - or, for the answer to a key, when that view's window is closed and so cannot
-//     show it. status() is the console side of this for text that has no view to go to.
+//     when verbose. The answer to a key goes to the journal when that view's pane is closed and so cannot show it.
+//     status() is the console side of this for text that has no view to go to.
 
 inline bool& verbosityFlag() noexcept {
     static bool verbose = false;
@@ -118,7 +118,7 @@ inline std::string formatSignificant(double value, int digits) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Colour maps
+// Color maps
 // ---------------------------------------------------------------------------------------------------------------------
 
 // Number of built-in cv::COLORMAP_* values (0 .. count - 1) in the OpenCV these headers belong to.
@@ -126,7 +126,7 @@ constexpr int builtinColormapCount() noexcept {
     return cv::COLORMAP_DEEPGREEN + 1;
 }
 
-// A colour for category 'index' (BGR): 32 colours, light enough for dark backgrounds, one for each class up to
+// A color for category 'index' (BGR): 32 colours, light enough for dark backgrounds, one for each class up to
 // classification::maximumClasses. The first few (blue, orange, green, red) are the most distinct, since most uses need
 // only a handful; the later ones were picked by computer, each as far as possible from all before it. No two are closer
 // than 14 in CIEDE2000 colour difference. Used for regression stages and classes alike, so the n-th of either gets the
@@ -224,7 +224,7 @@ inline std::ostream& ppColormap(std::ostream& os, int colormap) {
     return os << colormapName(colormap);
 }
 
-// A 256 x 1 CV_8UC3 lookup table for a built-in colour map, optionally reversed (255 maps to the colour of 0).
+// A 256 x 1 CV_8UC3 lookup table for a built-in color map, optionally reversed (255 maps to the color of 0).
 inline cv::Mat colormapTable(int colormap, bool reverse = false) {
     cv::Mat ramp(256, 1, CV_8UC1);
     for (int i = 0; i < 256; ++i)

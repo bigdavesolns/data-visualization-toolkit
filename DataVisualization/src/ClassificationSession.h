@@ -33,10 +33,10 @@
 // feature set, window size) stays changed, for the next run.
 //
 // Output. The image view's status window shows each run's one-line summary, the acknowledgement of a setting (+ / -,
-// J, W), why a key could not act, and the re-runs that follow the zoom (see ViewBase::showStatus; the console gets a
-// copy when verbose). The console always gets what a key exists to print: L's BIC table and X's statistics. Progress
-// notes and the details after a run's summary (thresholds, components, cluster centres, the statistics table) go to
-// the console only when verbose (-v, see helpers.h).
+// J, W), why a key could not act, and the re-runs that follow the zoom (see ViewBase::showStatus). The journal gets
+// what a key exists to print, L's BIC table and X's statistics, and opens for it. It also gets the details of every run
+// a key started (thresholds, components, cluster centres, the statistics table), without opening for them. When verbose
+// (-v, see helpers.h), 'console' gets a copy of the status text, and progress notes.
 class ClassificationSession {
 public:
     enum class Method {
@@ -67,7 +67,7 @@ public:
     void chooseClassCountByBic();
     void cycleFeatureSet();
     void cycleWindowSize();
-    void printStatistics() const;
+    void printStatistics() const; // X: to the journal
     void clear();
     Method getMethod() const noexcept {
         return method;
@@ -91,7 +91,8 @@ private:
     bool runClustering(Method method, bool announce);
     void publish(const cv::Mat& labels, int classes, const std::vector<std::string>& names, const std::string& caption);
     void showClusterHistograms(const cv::Mat& labels, int classes);
-    void printClusterCenters(const classification::Clustering& clustering) const;
+    void printClusterCenters(std::ostream& out, const classification::Clustering& clustering) const;
+    void writeStatistics(std::ostream& out) const; // of the class map shown
 
     ImageView& image;
     HistoView* histogram{ nullptr };

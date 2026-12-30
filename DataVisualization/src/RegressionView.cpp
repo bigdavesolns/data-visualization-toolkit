@@ -11,7 +11,7 @@
 namespace {
 
     // ---------------------------------------------------------------------------------------------------------------
-    // Console reporting. All numbers come from Regression.h; this is presentation only. See the comment block at the
+    // Reports for the journal. All numbers come from Regression.h; this is presentation only. See the comment block at the
     // top of Regression.h for what each metric means and the rules of thumb used in the notes below.
     // formatFixed / formatSignificant (helpers.h) print "n/a" for undefined (NaN) metrics.
     // ---------------------------------------------------------------------------------------------------------------
@@ -62,13 +62,17 @@ namespace {
 
         out << "Regression fits for " << sampleCount << " samples (" << source << "); * marks the lowest " << criterionName
             << ":\n";
-        out << std::left << std::setw(13) << "Model" << std::right << std::setw(10) << "R^2" << std::setw(11) << "adj R^2"
+        out << ink::heading << std::left << std::setw(13) << "Model" << std::right << std::setw(10) << "R^2" << std::setw(11) << "adj R^2"
             << std::setw(12) << "RMSE" << std::setw(11) << "AICc" << std::setw(9) << ("d" + criterionName) << std::setw(11)
-            << "BIC" << std::setw(8) << "DW" << "  Equation\n";
+            << "BIC" << std::setw(8) << "DW" << "  Equation\n"
+            << ink::plain;
         for (std::size_t i = 0; i < fits.size(); ++i) {
             const regression::Result& fit = fits[i];
             const bool isBest = comparison.best && *comparison.best == i;
-            out << std::left << std::setw(13) << (std::string(regression::name(fit.model)) + (isBest ? " *" : ""))
+            out << (isBest ? ink::good
+                : fit.valid ? ink::plain
+                : ink::dim)
+                << std::left << std::setw(13) << (std::string(regression::name(fit.model)) + (isBest ? " *" : ""))
                 << std::right;
             if (!fit.valid) {
                 out << "not available (needs " << regression::requirements(fit.model) << ")\n";
@@ -80,6 +84,7 @@ namespace {
                 << std::setw(8) << formatFixed(fit.durbinWatson, 3) << "  " << fit.equation << "\n";
         }
 
+        out << ink::plain;
         if (!comparison.best) {
             out << (criterion == regression::Criterion::BIC
                 ? "Best fit: undetermined (BIC needs at least p + 2 samples, i.e. 3 for constant up to 7 for the "
@@ -93,6 +98,7 @@ namespace {
         // Notes go above the verdict so that "Best fit:" is always the last line.
         // 1) Close contenders. delta < 2 means the data cannot really tell the models apart; if one of them is simpler
         //    than the winner, it is usually the better choice.
+        out << ink::note;
         if (!comparison.plausible.empty()) {
             out << "  note: also within 2 " << criterionName << " of the best (about as well supported):";
             std::string simpler;
@@ -120,7 +126,7 @@ namespace {
         // say that instead of printing a misleading 1.000.
         const auto rankedCount = std::count_if(comparison.delta.begin(), comparison.delta.end(),
             [](double delta) { return std::isfinite(delta); });
-        out << "Best fit: " << regression::name(best.model) << "  (" << criterionName << "="
+        out << ink::good << "Best fit: " << regression::name(best.model) << "  (" << criterionName << "="
             << formatFixed(regression::score(best, criterion), 2);
         if (rankedCount > 1)
             out << (criterion == regression::Criterion::BIC ? ", BIC weight=" : ", Akaike weight=")
@@ -128,7 +134,8 @@ namespace {
         else
             out << ", only model with enough samples to rank";
         out << ", adj R^2=" << formatFixed(best.adjustedRSquared, 4) << ", DW=" << formatFixed(best.durbinWatson, 2)
-            << ")  " << best.equation << "\n";
+            << ")  " << best.equation << "\n"
+            << ink::plain;
         return comparison;
     }
 
@@ -160,9 +167,10 @@ namespace {
     // the score column (the one the run was driven by: the I fit's criterion, or the B setting for manual stages).
     void printStageTable(std::ostream& out, const std::vector<regression::Stage>& stages, const std::string& lastColumn,
         regression::Criterion criterion) {
-        out << std::left << std::setw(7) << "Stage" << std::setw(13) << "Added" << std::right << std::setw(10) << "R^2"
+        out << ink::heading << std::left << std::setw(7) << "Stage" << std::setw(13) << "Added" << std::right << std::setw(10) << "R^2"
             << std::setw(11) << "adj R^2" << std::setw(11) << regression::name(criterion) << std::setw(7) << "runs"
-            << std::setw(10) << "expected" << std::setw(8) << "z" << std::setw(7) << "DW" << "  " << lastColumn << "\n";
+            << std::setw(10) << "expected" << std::setw(8) << "z" << std::setw(7) << "DW" << "  " << lastColumn << "\n"
+            << ink::plain;
         for (const regression::Stage& stage : stages) {
             const regression::Result& combined = stage.combined;
             out << std::left << std::setw(7) << stage.index << std::setw(13) << regression::name(stage.component.model)
@@ -176,7 +184,8 @@ namespace {
         if (stages.empty())
             return;
         const regression::Stage& last = stages.back();
-        out << "Model: " << last.combined.equation << " (" << last.combined.parameterCount << " parameters)\n";
+        out << ink::good << "Model: " << last.combined.equation << " (" << last.combined.parameterCount << " parameters)\n"
+            << ink::plain;
         for (std::size_t i = 0; i < last.components.size(); ++i)
             out << "  " << i + 1 << ". " << std::left << std::setw(12) << regression::name(last.components[i].model)
             << std::right << last.components[i].equation << "\n";
@@ -196,9 +205,10 @@ namespace {
             << regression::name(iteration.criterion) << (iteration.startRank == 1 ? "" : ", lowest final score") << "):\n";
         printStageTable(out, iteration.stages, "Combined model (after backfitting)", iteration.criterion);
         if (iteration.rejected)
-            out << "  note: a further " << regression::name(iteration.rejected->model)
+            out << ink::note << "  note: a further " << regression::name(iteration.rejected->model)
             << " stage was tried and dropped because it did not lower the combined "
-            << regression::name(iteration.criterion) << "\n";
+            << regression::name(iteration.criterion) << "\n"
+            << ink::plain;
         const regression::Stage& last = iteration.stages.back();
         out << "Stopped after stage " << last.index << ": " << regression::describe(iteration.stopReason) << " (runs "
             << last.combined.runs.runs << " vs " << formatFixed(last.combined.runs.expected, 1)
@@ -395,15 +405,20 @@ void RegressionView::compareModels() {
             return;
         }
     }
-    if (!manualStages.empty())
-        console << "Next stage after kept: " << manualStages.back().combined.equation << "\n";
     std::vector<regression::Result> allFits;
     for (std::size_t i = 0; i < regression::allModels.size(); ++i)
         allFits.push_back(displayedFit(i));
-    const regression::Comparison comparison = printFitComparison(console, allFits, samples.size(), source, criterion);
+    const regression::Comparison comparison = regression::compare(allFits, criterion);
+    report(std::string("Model comparison: ") +
+        (comparison.best ? std::string("best ") + regression::name(allFits[*comparison.best].model)
+            : std::string("undetermined")),
+        [&](std::ostream& out) {
+            if (!manualStages.empty())
+                out << "Next stage after kept: " << manualStages.back().combined.equation << "\n";
+            printFitComparison(out, allFits, samples.size(), source, criterion);
+        });
     // Put the winner on the plot. allFits is in allModels order, so its index is also the m/n position, and cycling
-    // simply continues from the best model. showFit(false): the table already printed this fit's numbers, and
-    // "Best fit:" stays the last console line.
+    // simply continues from the best model. showFit(false): the table already has this fit's numbers.
     bestFitIndex = comparison.best;
     stageMode = false; // F always returns to the single-model view
     if (comparison.best)
@@ -438,7 +453,10 @@ void RegressionView::toggleStageMode() {
             return;
         }
     }
-    printIteration(console, *iteration, samples.size(), source);
+    const std::size_t stageCount = iteration->stages.size();
+    report(std::string("Iterative fit by ") + regression::name(criterion) + ": " + std::to_string(stageCount) +
+        (stageCount == 1 ? " stage" : " stages"),
+        [this](std::ostream& out) { printIteration(out, *iteration, samples.size(), source); });
     if (iteration->stages.empty())
         return;
     stageMode = true;
@@ -491,7 +509,8 @@ void RegressionView::keepStage() {
     }
     retarget();
     showFit(false);
-    printManualSequence(console, manualStages, samples.size(), source, criterion);
+    report("Kept stages: " + regression::summarizeComponents(manualStages.back().components),
+        [this](std::ostream& out) { printManualSequence(out, manualStages, samples.size(), source, criterion); });
 }
 
 void RegressionView::undoStage() {
@@ -513,7 +532,10 @@ void RegressionView::dropStages(bool all) {
     retarget();
     if (!stageMode)
         showFit(false);
-    printManualSequence(console, manualStages, samples.size(), source, criterion);
+    report(manualStages.empty()
+        ? std::string("Kept stages: none left")
+        : "Undid a stage; kept: " + regression::summarizeComponents(manualStages.back().components),
+        [this](std::ostream& out) { printManualSequence(out, manualStages, samples.size(), source, criterion); });
 }
 
 // Every view follows m / n, F, I, k and u, so the same model or stage can be looked at three ways.

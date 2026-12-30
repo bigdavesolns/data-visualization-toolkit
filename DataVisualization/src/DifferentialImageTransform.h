@@ -6,7 +6,7 @@
 //
 // The image is Gaussian-blurred with a g x g kernel (g is made odd and at least 1). With an offset k > 0, every pixel
 // is compared with its neighbours k pixels to the right, below, and diagonally; the largest absolute difference is
-// kept, shifted back to cover the whole frame, and thresholded at t (values above t become 255, the rest 0). With
+// kept, shifted back to cover the whole frame, and thresholded at t (values below t go to 0, the rest stay). With
 // k = 0 the blurred image itself is thresholded. 'saturate' stretches the result to the full 0..255 range.
 cv::Mat DifferentialImageTransform(cv::Mat img, int g, int k, unsigned char t, bool saturate = true);
 

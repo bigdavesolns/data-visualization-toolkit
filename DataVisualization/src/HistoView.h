@@ -15,7 +15,7 @@
 // Selections pick bins, and the picked range is shown in colour (or, with setColorSelectedRange(false), everything
 // else is) both here and in the followed ImageView, whose false-colour map is replaced by the derived one; the caption
 // names the selection. Raw-data statistics for the pixels a selection covers (from the followed view's associated raw
-// data) appear in the status window after each new selection, and the s key prints them to the console. Changing the
+// data) appear in the status window after each new selection, and the s key puts them in the journal. Changing the
 // selection behaviour (1-5) is acknowledged in the status window too.
 // How a left click / drag selects is the SelectionBehavior:
 //   AutoIntensity         click: threshold [bin, 255]; drag: the band of bins between the two ends

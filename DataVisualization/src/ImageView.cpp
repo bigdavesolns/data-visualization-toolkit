@@ -85,6 +85,9 @@ bool ImageView::canOpen() const {
 void ImageView::onOpened() {
     fitPlotToViewport();
 }
+void ImageView::onPaneResized(cv::Size size) {
+    setMaximumWindowSize(size);
+}
 
 void ImageView::associateRawData(const cv::Mat* rawData) {
     pdata = rawData != nullptr && !rawData->empty() ? rawData : nullptr;
@@ -109,6 +112,8 @@ void ImageView::viewportChanged() {
 }
 void ImageView::viewOptionsChanged() {
     ++viewOptionVersion;
+    if (!orig.empty())
+        fitPlotToViewport(); // the spectrum strip may have come or gone
     invalidateView();
 }
 
@@ -166,11 +171,22 @@ void ImageView::setMaximumWindowSize(cv::Size size) {
     fitPlotToViewport();
 }
 
+bool ImageView::hasSpectrumStrip() const noexcept {
+    return _showSpectrum && _viewAsColor && orig.channels() == 1;
+}
+int ImageView::spectrumWidth(int plotWidth) noexcept {
+    return std::max(5, plotWidth / 40);
+}
+
+// The picture gets the whole pane, less the room for the spectrum strip beside it.
 void ImageView::fitPlotToViewport() {
-    cv::Size size = maxplotsize;
+    cv::Size room = maxplotsize;
+    if (hasSpectrumStrip())
+        room.width = std::max(1, room.width - spectrumWidth(room.width));
+    cv::Size size = room;
     if (_aspectLocked && !viewport.empty()) {
-        const double scale = std::min(static_cast<double>(maxplotsize.width) / viewport.width,
-            static_cast<double>(maxplotsize.height) / viewport.height);
+        const double scale = std::min(static_cast<double>(room.width) / viewport.width,
+            static_cast<double>(room.height) / viewport.height);
         size = { std::max(1, cvRound(viewport.width * scale)), std::max(1, cvRound(viewport.height * scale)) };
     }
     resizeWindow(size);
@@ -430,13 +446,14 @@ bool ImageView::handleKey(int key) {
         setShowValueSpectrum(!isShowingValueSpectrum());
         return true;
     case 'p':
-        printSelectionHistory(std::cout);
+        report("Zoom history", [this](std::ostream& out) { printSelectionHistory(out); });
         return true;
     case 'v':
-        printRawSelectionStatistics(std::cout);
+        report(rightSelectionHistory.empty() ? "Raw statistics: viewport" : "Raw statistics: right selection",
+            [this](std::ostream& out) { printRawSelectionStatistics(out); });
         return true;
     case ' ':
-        printStatus(std::cout);
+        report("Colour map and viewport", [this](std::ostream& out) { printStatus(out); });
         return true;
     case 'O':
         if (hasClassMap())
@@ -496,13 +513,13 @@ cv::Mat ImageView::buildBaseView() const {
     else {
         cv::applyColorMap(resized, view, customColormap);
         if (_showSpectrum) {
-            const int spectrumWidth = std::max(5, plotsize.width / 40);
-            cv::Mat output(plotsize.height, plotsize.width + spectrumWidth, CV_8UC3);
+            const int stripWidth = spectrumWidth(plotsize.width);
+            cv::Mat output(plotsize.height, plotsize.width + stripWidth, CV_8UC3);
             view.copyTo(output(cv::Rect(0, 0, view.cols, view.rows)));
-            cv::Mat ramp(plotsize.height, spectrumWidth, CV_8UC1);
+            cv::Mat ramp(plotsize.height, stripWidth, CV_8UC1);
             for (int y = 0; y < ramp.rows; ++y)
                 ramp.row(y).setTo(cv::Scalar(255 - (255 * y) / std::max(1, ramp.rows - 1)));
-            cv::Mat strip = output(cv::Rect(plotsize.width, 0, spectrumWidth, plotsize.height));
+            cv::Mat strip = output(cv::Rect(plotsize.width, 0, stripWidth, plotsize.height));
             cv::applyColorMap(ramp, strip, customColormap);
             view = output;
         }
@@ -575,7 +592,7 @@ void ImageView::onRightDragDone() {
     else {
         clear(rightSelectionRedo);
         rightSelectionHistory.push(selection);
-        // Automatic report: the status window (v prints it to the console on demand).
+        // Automatic report: the status window (v puts it in the journal on demand).
         std::ostringstream report;
         printRawSelectionStatistics(report);
         showStatus(report.str());
